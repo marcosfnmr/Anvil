@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Local Anvil lifecycle. Run from Linux or WSL with Docker Compose v2+."""
+import argparse
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from datetime import datetime, timezone
+
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+os.umask(0o077)
+IMAGES = {"plc-s7": "", "field": ".field", "modbus-tcp": ".modbus", "scada": ".scada",
+          "capture": ".capture", "egress-proxy": ".egress", "protocol-ingress": ".ingress"}
+URL = "http://127.0.0.1:8000"
+ENV = ROOT / ".env"
+
+
+def run(*args, capture=False, **kwargs):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE if capture else kwargs.pop("stdout", None), **kwargs).stdout
+
+
+def compose(*args, **kwargs):
+    return run("docker", "compose", *args, **kwargs)
+
+
+def inspect_db(path, legacy=False):
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"Base inexistente o vacía: {path}")
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        if db.execute("pragma integrity_check").fetchall() != [("ok",)]:
+            raise ValueError("SQLite no supera integrity_check")
+        if db.execute("PRAGMA user_version").fetchone()[0] > 1:
+            raise ValueError("Esta base necesita una versión posterior de Anvil")
+        tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+        if "scenarios" not in tables or ("platform_users" not in tables and not legacy):
+            raise ValueError("No es una copia de Anvil compatible")
+        return "platform_users" in tables and bool(db.execute("select 1 from platform_users limit 1").fetchone())
+    finally:
+        db.close()
+
+
+def configure_token(required):
+    lines = ENV.read_text().splitlines() if ENV.exists() else []
+    other = [line for line in lines if not line.startswith("ANVIL_BOOTSTRAP_TOKEN=")]
+    if required:
+        existing = next((line.split("=", 1)[1] for line in lines if line.startswith("ANVIL_BOOTSTRAP_TOKEN=")), "")
+        other.append("ANVIL_BOOTSTRAP_TOKEN=" + (existing if len(existing) >= 32 else secrets.token_hex(32)))
+        print("Primera cuenta: consulta ANVIL_BOOTSTRAP_TOKEN en .env y ejecuta ./anvil finalize tras el alta.")
+    if lines != other:
+        with tempfile.NamedTemporaryFile("w", dir=ROOT, delete=False) as temp:
+            temp.write("".join(line + "\n" for line in other))
+        os.replace(temp.name, ENV)
+
+
+def helper(code, **kwargs):
+    return run("docker", "run", "--rm", "-i", "--network", "none", "--read-only",
+               "--mount", f"type=volume,src={volume},dst=/data", "--entrypoint", "python",
+               image, "-c", code, **kwargs)
+
+
+def backup():
+    backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = backups / datetime.now(timezone.utc).strftime("anvil-%Y%m%dT%H%M%S-%fZ.db")
+    pending = target.with_suffix(".pending")
+    with pending.open("xb") as out:
+        helper("""import sqlite3,sys,tempfile,shutil
+with tempfile.TemporaryDirectory(dir='/data') as d:
+    src=sqlite3.connect('file:/data/anvil.db?mode=ro', uri=True)
+    dst=sqlite3.connect(d+'/copy')
+    src.backup(dst)
+    dst.close()
+    with open(d+'/copy','rb') as f: shutil.copyfileobj(f,sys.stdout.buffer)
+""", stdout=out)
+    inspect_db(pending)
+    pending.replace(target)
+    print("Copia verificada:", target)
+    return target
+
+
+def load_db(path):
+    with path.open("rb") as src:
+        helper("""import sqlite3,sys,shutil,os,tempfile
+os.umask(0o077)
+with tempfile.TemporaryDirectory(dir='/data') as d:
+    p=d+'/new.db'
+    with open(p,'wb') as f: shutil.copyfileobj(sys.stdin.buffer,f)
+    db=sqlite3.connect(p)
+    if db.execute('pragma integrity_check').fetchall()!=[('ok',)]: raise RuntimeError('invalid database')
+    db.close()
+    for suffix in ('-wal','-shm','-journal'):
+        if os.path.exists('/data/anvil.db'+suffix): os.replace('/data/anvil.db'+suffix,d+'/'+suffix)
+    os.replace(p,'/data/anvil.db')
+""", stdin=src)
+
+
+def cached_base(path):
+    # Reuse only the exact pinned digest. A local tag prevents a registry
+    # metadata lookup when Docker Desktop is disconnected.
+    arg, ref = Path(path).read_text().splitlines()[0].removeprefix("ARG ").split("=", 1)
+    digest = ref.split("@sha256:")[1]
+    local = "anvil-local/base:" + digest
+    run("docker", "tag", ref.removeprefix("docker.io/library/"), local)
+    return ["--build-arg", f"{arg}={local}"]
+
+
+def build(name):
+    path = "plc/Dockerfile" + IMAGES[name]
+    if local_bases and name == "capture":
+        run("docker", "image", "inspect", "--format", "{{.Id}}", "anvil/capture:dev")
+        return
+    flags = cached_base(path) if local_bases else []
+    run("docker", "build", *flags, "-t", f"anvil/{name}:dev", "-f", path, "plc")
+
+
+def ready():
+    with urllib.request.urlopen(URL + "/api/ready", timeout=5) as response:
+        result = json.load(response)
+    if result.get("status") != "ready":
+        raise RuntimeError(result)
+    print(URL, result)
+
+
+def start():
+    compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "120")
+    ready()
+
+
+def main():
+    global image, volume, backups, local_bases
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices="install start stop status doctor backup snapshots restore update finalize".split())
+    parser.add_argument("file", nargs="?", type=Path)
+    parser.add_argument("--yes", action="store_true", help="Confirmar restauración")
+    parser.add_argument("--local-bases", action="store_true", help="Usar bases locales fijadas y la imagen de captura existente")
+    args = parser.parse_args()
+    local_bases = args.local_bases
+    cmd = args.command
+    if not shutil.which("docker"):
+        raise ValueError("Instala Docker Engine con Compose o Docker Desktop con integración WSL.")
+    # Resolve the socket group on the host instead of assuming a fixed Linux GID.
+    socket = Path(os.environ.get("ANVIL_DOCKER_SOCKET", "/var/run/docker.sock"))
+    if socket.is_socket() and "ANVIL_DOCKER_API_USER" not in os.environ:
+        explicit = ENV.is_file() and any(line.startswith("ANVIL_DOCKER_API_USER=")
+                                         for line in ENV.read_text().splitlines())
+        if not explicit:
+            os.environ["ANVIL_DOCKER_API_USER"] = f"65534:{socket.stat().st_gid}"
+    config = json.loads(compose("config", "--format", "json", capture=True))
+    volume = config["volumes"]["anvil-data"]["name"]
+    image = config["services"]["backend"]["image"]
+    backups = Path.home() / ".local/share/anvil" / config["name"] / "backups"
+    if cmd == "stop":
+        return compose("stop")
+    if cmd in ("doctor", "status"):
+        compose("ps")
+        if cmd == "doctor":
+            print(platform.platform(), "WSL" if "microsoft" in platform.release().lower() else "Linux")
+            run("docker", "compose", "version")
+            run("docker", "info", "--format", "Docker {{.ServerVersion}} · CPU {{.NCPU}} · RAM {{.MemTotal}}")
+            print("Espacio libre (GiB):", shutil.disk_usage(ROOT).free // 2**30)
+            run("docker", "image", "inspect", "--format", "{{index .RepoTags 0}}", *[f"anvil/{n}:dev" for n in IMAGES])
+            compose("exec", "-T", "-u", "65534", "backend", "stat", "-c", "%a %u %n", "/data", "/data/anvil.db")
+        return ready()
+    if cmd == "snapshots":
+        helper("from pathlib import Path; print(*sorted(p.name for p in Path('/data/snapshots').glob('daily-*.db')), sep=chr(10))")
+        print("Copias externas:", backups)
+        return
+    if cmd == "backup":
+        backup()
+        return
+    if cmd == "restore":
+        if not args.file or not args.yes:
+            parser.error("restore COPIA.db --yes (reemplaza la base de datos actual)")
+        if re.fullmatch(r"daily-\d{4}-\d{2}-\d{2}\.db", str(args.file)):
+            backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=backups, suffix=".db", prefix="restored-", delete=False) as out:
+                helper("import sys,shutil;shutil.copyfileobj(open('/data/snapshots/" + str(args.file) + "','rb'),sys.stdout.buffer)", stdout=out)
+                args.file = Path(out.name)
+        has_user = inspect_db(args.file)
+    if cmd in ("install", "update"):
+        version = run("docker", "version", "--format", "{{.Server.Version}}", capture=True).decode()
+        if int(version.split(".")[0]) < 28:
+            raise ValueError("Se necesita Docker Engine 28 o posterior")
+        run("docker", "info", "--format", "Docker {{.ServerVersion}} · CPU {{.NCPU}} · RAM {{.MemTotal}}")
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            list(pool.map(build, IMAGES))
+        flags = cached_base("backend/Dockerfile") + cached_base("docker_proxy/Dockerfile") if local_bases else []
+        compose("build", *flags)
+    exists = helper("import os;print(int(os.path.isfile('/data/anvil.db')))", capture=True).strip() == b"1"
+    legacy = ROOT / "data/anvil.db"
+    if cmd == "restore":
+        compose("stop", "backend")
+        previous = None
+        try:
+            if exists:
+                previous = backup()
+            load_db(args.file)
+            configure_token(not has_user)
+            start()
+        except Exception:
+            if previous:
+                compose("stop", "backend")
+                load_db(previous)
+                configure_token(not inspect_db(previous))
+            if exists:
+                start()
+            raise
+        return
+    if not exists and legacy.exists():
+        compose("stop", "backend")
+        backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=backups, suffix=".db", prefix="legacy-", delete=False) as f:
+            saved = Path(f.name)
+        src = sqlite3.connect(legacy.as_uri() + "?mode=ro", uri=True)
+        dst = sqlite3.connect(saved)
+        src.backup(dst)
+        dst.close()
+        src.close()
+        has_user = inspect_db(saved, legacy=True)
+        print("Copia previa verificada:", saved)
+        load_db(saved)
+    elif exists:
+        if cmd in ("install", "update"):
+            backup()
+        has_user = helper("""import sqlite3
+db=sqlite3.connect('file:/data/anvil.db?mode=ro',uri=True)
+print(int(bool(db.execute('select 1 from platform_users limit 1').fetchone())))""", capture=True).strip() == b"1"
+    else:
+        has_user = False
+    if cmd == "finalize" and not has_user:
+        raise ValueError("Crea antes la primera cuenta.")
+    configure_token(not has_user)
+    if has_user:
+        os.environ["ANVIL_BOOTSTRAP_TOKEN"] = ""
+    start()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Anvil: {error}")

@@ -75,7 +75,24 @@
           <div class="canvas-toolbar"><div><span class="eyebrow">TOPOLOGÍA</span><strong id="canvas-summary">0 dispositivos</strong></div>
             <div id="canvas-network-hint" class="canvas-hint">Una red compartida por escenario</div>
             <details class="zone-editor"><summary>Zonas Purdue</summary><div class="zone-editor-body"><p class="section-help">Cada zona usa una red Docker interna. El tráfico entre zonas está bloqueado; aún no hay rutas configurables.</p><div id="zone-list"></div><button id="add-zone-button" class="tiny-button" type="button">Añadir zona</button></div></details>
-            <details class="zone-editor field-runtime-settings"><summary>Ritmo del proceso</summary><div class="zone-editor-body"><p class="section-help">Elige dónde se ejecuta el motor central del proceso. Los objetos de campo pueden estar en otras zonas; cada enlace cruzado necesita habilitar su gateway desde el inspector.</p><label>Zona de ejecución del motor<select id="field-runtime-zone"><option value="">Automática (zona de campo conectada)</option></select></label><label>Ciclo del proceso (ms)<input id="field-cycle-ms" type="number" min="10" max="5000" step="1" value="100"></label><label>Espera máxima para sincronizar PLC (ms)<input id="field-sync-timeout-ms" type="number" min="1" max="5000" step="1" value="50"></label><label>Timeout de enlace PLC-campo (ms)<input id="field-bridge-timeout-ms" type="number" min="100" max="60000" step="100" value="2000"></label></div></details>
+            <details class="zone-editor field-runtime-settings"><summary>Ritmo del proceso</summary><div class="zone-editor-body">
+              <section id="process-clock" hidden>
+                <strong>Reloj de la planta</strong>
+                <output id="clock-readout"></output>
+                <label>Velocidad de simulación<select id="clock-speed">
+                  <option value="0.1">×0,1</option><option value="0.5">×0,5</option>
+                  <option value="1" selected>×1</option><option value="2">×2</option>
+                  <option value="5">×5</option><option value="10">×10</option>
+                </select></label>
+                <div class="clock-actions">
+                  <button type="button" class="tiny-button" data-clock="pause">Pausar</button>
+                  <button type="button" class="tiny-button" data-clock="resume">Reanudar</button>
+                  <button type="button" class="tiny-button" data-clock="step">Un ciclo</button>
+                  <button type="button" class="tiny-button" data-clock="reset">Reiniciar planta</button>
+                </div>
+                <p id="clock-physics"></p>
+                <p class="section-help">El reloj controla la física y los temporizadores S7 conectados. Las comunicaciones y los ejercicios mantienen su tiempo real. Pausa el escenario para detener todos los contenedores.</p>
+              </section><p class="section-help">Elige dónde se ejecuta el motor central del proceso. Los objetos de campo pueden estar en otras zonas; cada enlace cruzado necesita habilitar su gateway desde el inspector.</p><label>Zona de ejecución del motor<select id="field-runtime-zone"><option value="">Automática (zona de campo conectada)</option></select></label><label>Ciclo del proceso (ms)<input id="field-cycle-ms" type="number" min="10" max="5000" step="1" value="100"></label><label>Espera máxima para sincronizar PLC (ms)<input id="field-sync-timeout-ms" type="number" min="1" max="5000" step="1" value="50"></label><label>Timeout de enlace PLC-campo (ms)<input id="field-bridge-timeout-ms" type="number" min="100" max="60000" step="100" value="2000"></label></div></details>
             <p id="process-runtime-status" class="process-runtime-status" role="status" aria-live="polite" hidden></p></div>
           <div id="drawflow" class="drawflow-canvas"></div>
           <div id="empty-canvas" class="empty-canvas"><div class="empty-icon" aria-hidden="true">＋</div>

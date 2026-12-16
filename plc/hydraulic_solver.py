@@ -222,6 +222,15 @@ def solve_hydraulic_network(
     values = [pressure_guess.get(node, boundary_mean + max_head * 0.5 + guess_head * 0.25)
               for node in free_nodes]
 
+    # A high downstream reservoir can bias the mean far above the pump's
+    # shut-off head. Seed the discharge from its actual suction boundary so
+    # unreachable branches start closed and reachable ones remain solvable.
+    for edge in edges:
+        if (edge.kind == "pump" and edge.start in fixed_pressures_kpa
+                and edge.end in pressure_index and edge.end not in pressure_guess):
+            index = pressure_index[edge.end]
+            values[index] = min(values[index], fixed_pressures_kpa[edge.start] + edge.head_kpa)
+
     def pressure(node: str, state: list[float]) -> float:
         return fixed_pressures_kpa[node] if node in fixed_pressures_kpa else state[pressure_index[node]]
 

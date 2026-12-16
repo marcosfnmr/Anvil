@@ -44,30 +44,21 @@ La traza S7 se basa en callbacks del simulador (cliente, DB, bytes, valor observ
 
 El backend sirve tanto la API como el frontend. Cada escenario obtiene una red Docker propia y cada dispositivo se ejecuta en un contenedor etiquetado y gestionado por Anvil. Las operaciones de consola se ejecutan desde el contenedor PLC hacia su propio servidor S7, manteniendo aislada la red OT.
 
-## Inicio rápido con Docker CLI
+## Instalación local
 
-Requisitos: Docker Engine 28 o posterior, Docker Compose v2 y acceso al socket
-Docker. Engine 28 habilita el gateway `isolated` usado por las redes de
-escenario para quitar la dirección bridge del host.
-
-```bash
-git clone https://github.com/marcosfnmr/Anvil.git
-cd Anvil
-
-docker build -t anvil/plc-s7:dev ./plc
-docker compose up -d --build
-curl http://localhost:8000/api/ready
-```
-
-Abrir `http://localhost:8000/` para usar el editor o `http://localhost:8000/docs` para consultar OpenAPI.
-
-Para detener solamente el backend:
+En Linux o Windows con WSL2, usa Python 3.11 o posterior, Docker Engine 28+
+y Compose v2 o posterior. Desde la carpeta del proyecto ejecuta
 
 ```bash
-docker compose down
+./anvil install
+./anvil doctor
 ```
 
-Los PLCs desplegados desde Anvil se detienen desde la interfaz antes de ejecutar `docker compose down`.
+Abre [Anvil](http://127.0.0.1:8000/). En una instalación vacía, usa el token
+de `.env` para crear el administrador y ejecuta `./anvil finalize`.
+El instalador conserva la base existente y crea una copia al migrar.
+Consulta [la guía de instalación](docs/getting-started.md) y
+[la recuperación de datos](docs/OPERATIONS.md#actualización-segura).
 
 ## Pruebas
 

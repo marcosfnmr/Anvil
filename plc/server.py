@@ -133,6 +133,11 @@ def run_simulation(
         elapsed_seconds = (scan_cycle_seconds if last_scan_started is None
                            else max(0.0, scan_started - last_scan_started))
         last_scan_started = scan_started
+        if isinstance(field, FieldBridge):
+            elapsed_seconds = field.scan_duration(elapsed_seconds)
+            if elapsed_seconds is None:
+                scheduler.wait_next(stop_event)
+                continue
         scan_sequence += 1
         for component in components:
             component_buffer = _component_buffer(component, db_buffers, io_buffers)
@@ -221,6 +226,7 @@ def main() -> int:
         latches=[latch.model_dump(mode="json") for latch in config.latches],
         counters=[counter.model_dump(mode="json") for counter in config.counters],
         sequences=[sequence.model_dump(mode="json") for sequence in config.sequences],
+        clock=(lambda: field.logic_time) if field else time.monotonic,
         safe_off_inputs_provider=links.safe_off_inputs,
         retained_state=(load_state("/var/lib/anvil/retention/state.json")
                         if config.retain_logic_state else None),

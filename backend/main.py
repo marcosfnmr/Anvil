@@ -63,6 +63,7 @@ def create_app(*, initialize_database: bool = True, auth_enabled: bool | None = 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         scheduler_stop = asyncio.Event()
+        backup_task = None
         scheduler_task: asyncio.Task | None = None
         historian_task: asyncio.Task | None = None
         protocol_trace_task: asyncio.Task | None = None
@@ -71,6 +72,9 @@ def create_app(*, initialize_database: bool = True, auth_enabled: bool | None = 
         if initialize_database:
             protect_sqlite_database_files(engine)
             create_db_and_tables()
+            if _enabled("ANVIL_AUTO_BACKUP") and engine.dialect.name == "sqlite":
+                from services.database_backup import backup_loop
+                backup_task = asyncio.create_task(backup_loop(scheduler_stop, engine.url.database))
             try:
                 with Session(engine) as session:
                     result = reconcile_runtime(
@@ -105,7 +109,7 @@ def create_app(*, initialize_database: bool = True, auth_enabled: bool | None = 
             if (scheduler_task is not None or historian_task is not None or protocol_trace_task is not None or audit_retention_task is not None
                     or deployment_recovery_task is not None):
                 scheduler_stop.set()
-                tasks = [task for task in (scheduler_task, historian_task, protocol_trace_task, audit_retention_task,
+                tasks = [task for task in (backup_task, scheduler_task, historian_task, protocol_trace_task, audit_retention_task,
                                            deployment_recovery_task) if task is not None]
                 await asyncio.gather(*tasks)
             await scenario_event_hub.shutdown()

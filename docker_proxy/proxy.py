@@ -233,7 +233,7 @@ class DockerGate:
                    for rule in RUNTIME_EXEC_POLICY):
             return False
         if kind == "field-runtime":
-            return cmd[3] in {"snapshot", "control"}
+            return cmd[3] in {"snapshot", "control", "clock"}
         if digest == "0ef830aba660b5238d389f95e39fd5949270f41d07bf1d5b428042ab7518c421":
             if kind not in {"plc-s7", "modbus-tcp"} or len(cmd) != 4:
                 return False

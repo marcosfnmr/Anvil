@@ -9,6 +9,11 @@ class FieldSimulation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["constant", "sine_wave", "process"] = "constant"
     period_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    gain: float = Field(default=1, ge=0, le=100, allow_inf_nan=False)
+    offset: float = Field(default=0, ge=-1e9, le=1e9, allow_inf_nan=False)
+    drift_per_hour: float = Field(default=0, ge=-1e6, le=1e6, allow_inf_nan=False)
+    deadband: float = Field(default=0, ge=0, le=1e9, allow_inf_nan=False)
+    delay_seconds: float = Field(default=0, ge=0, le=30, allow_inf_nan=False)
     noise: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
     seed: StrictInt | None = Field(default=None, ge=0, le=4294967295)
 
@@ -85,6 +90,8 @@ class PumpField(ActuatorBase):
 class VariableSpeedDriveField(FieldBase):
     """Variable-frequency drive with a REAL speed setpoint and process flow."""
     type: Literal["variable_speed_drive"]
+    inertia_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
+    wear_pct_per_hour: float = Field(default=0, ge=0, le=100, allow_inf_nan=False)
     initial_speed_pct: float = Field(default=0, ge=0, le=100, allow_inf_nan=False)
     response_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
     max_flow_lpm: float = Field(default=100, gt=0, le=3.4e38, allow_inf_nan=False)
@@ -116,12 +123,17 @@ class TankField(FieldBase):
     leak_flow_lpm: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
     demand_flow_lpm: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
     initial_temperature_c: float = Field(default=20, ge=-273.15, le=1000, allow_inf_nan=False)
+    supply_line_liters: float = Field(default=0, ge=0, le=1e6, allow_inf_nan=False)
     feed_temperature_c: float = Field(default=20, ge=-273.15, le=1000, allow_inf_nan=False)
+    ambient_amplitude_c: float = Field(default=0, ge=0, le=100, allow_inf_nan=False)
+    ambient_period_seconds: float = Field(default=86400, ge=1, le=31536000, allow_inf_nan=False)
     ambient_temperature_c: float = Field(default=20, ge=-273.15, le=1000, allow_inf_nan=False)
     heat_loss_rate_per_min: float = Field(default=0, ge=0, le=1000, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def valid_capacity(self):
+        if self.ambient_temperature_c - self.ambient_amplitude_c < -273.15:
+            raise ValueError("ambient cycle below absolute zero")
         if self.initial_level_liters > self.capacity_liters:
             raise ValueError("initial tank level cannot exceed capacity")
         return self

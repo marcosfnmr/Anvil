@@ -47,7 +47,27 @@ class FieldBridge:
         self.acknowledged_generation = None
         self.last_consumed_generation = None
         self.last_success = None
+        self.process_clock = None
+        self.consumed_step = (0, 0)
+        self.logic_time = 0.0
         self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def scan_duration(self, elapsed):
+        """Keep transport polling in real time while the simulated PLC is paused."""
+        with self.lock:
+            state = self.process_clock
+            if state is not None:
+                marker = (state["epoch"], state["steps"])
+                if state["paused"]:
+                    if marker[1] == 0 or marker == self.consumed_step:
+                        self.consumed_step = marker
+                        return None
+                    elapsed = state["step_ms"] / 1000
+                else:
+                    elapsed *= state["speed"]
+                self.consumed_step = marker
+            self.logic_time += elapsed
+            return elapsed
 
     def start(self):
         self.publish_quality()
@@ -134,7 +154,16 @@ class FieldBridge:
                         not isinstance(key, str) or value not in {'good', 'fault'}
                         for key, value in qualities.items()):
                     raise ValueError("field runtime returned invalid input quality")
+                clock = result.get("simulation_clock")
+                if clock is not None and not (
+                    isinstance(clock, dict) and type(clock.get("paused")) is bool
+                    and type(clock.get("speed")) in (float, int) and clock["speed"] in (0.1, 0.5, 1, 2, 5, 10)
+                    and all(type(clock.get(k)) is int and clock[k] >= 0 for k in ("epoch", "steps", "step_ms"))
+                    and 10 <= clock["step_ms"] <= 5000
+                ):
+                    raise ValueError("Invalid process clock")
                 with self.lock:
+                    self.process_clock = clock
                     self.inputs = values
                     self.input_quality = qualities
                     self.input_generation = generation

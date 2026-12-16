@@ -690,6 +690,41 @@ def field_values(scenario_id: UUID, session: SessionDependency, manager: DockerD
         raise HTTPException(status_code=502, detail=str(error)) from error
 
 
+class ProcessClockCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["pause", "resume", "step", "speed", "reset"]
+    speed: float | None = None
+
+    @model_validator(mode="after")
+    def validate_speed(self):
+        if self.action == "speed":
+            if self.speed not in (0.1, 0.5, 1, 2, 5, 10):
+                raise ValueError("Invalid process speed")
+        elif self.speed is not None:
+            raise ValueError("Only speed accepts a multiplier")
+        return self
+
+
+@router.post("/{scenario_id}/field/clock")
+def process_clock(scenario_id: UUID, payload: ProcessClockCommand,
+                  session: SessionDependency, manager: DockerDependency):
+    try:
+        record = _field_record(session, scenario_id)
+        if record.status != "running":
+            raise ValueError("The field clock requires a running scenario")
+        command = payload.model_dump(exclude_none=True)
+        result = field_operation(manager, str(scenario_id), "clock", command)
+        record_audit_event(session, str(scenario_id), "operator.process_clock",
+                           {**command, "seconds": result["seconds"]}, actor="api-client")
+        return result
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except DockerManagerError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
 @router.post("/{scenario_id}/field/{object_id}/control")
 def control_field(scenario_id: UUID, object_id: str, payload: FieldControl, session: SessionDependency, manager: DockerDependency):
     try:

@@ -552,3 +552,9 @@ body[data-workspace="editor"] .page-editor .page-actions .button { white-space: 
 [data-user-row] { display: grid; grid-template-columns: minmax(0, 1fr) 140px 80px minmax(240px, 1.4fr); align-items: center; gap: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
 [data-user-row] label { display: flex; align-items: center; gap: 8px; }
 @media (max-width: 760px) { .account-badge { max-width: 100%; } .user-create-form, [data-user-row], .scenario-member-row { grid-template-columns: 1fr; } .user-password-reset { grid-template-columns: 1fr; } }
+
+#process-clock:not([hidden]) { display:grid; gap:.65rem; border-bottom:1px solid #34464d; padding-bottom:.8rem; }
+#clock-readout { font: 600 .85rem monospace; color:#7de5c7; }
+#clock-physics { font-size:.78rem; line-height:1.55; margin:0; color:#bad1d7; }
+.clock-actions { display:flex; flex-wrap:wrap; gap:.4rem; }
+.clock-actions button[hidden] { display:none; }

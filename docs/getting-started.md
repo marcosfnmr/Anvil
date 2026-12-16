@@ -16,46 +16,34 @@ La versión mínima de Docker importa: las redes con gateway `isolated` se usan
 para evitar que el host tenga una dirección dentro de la zona. No ejecutes la
 instancia en un equipo con servicios OT de producción.
 
-## Obtener el código y construir runtimes
+## Instalar
+
+Abre una terminal Linux o WSL2 en la carpeta del proyecto. En Windows activa
+la integración de Docker Desktop con la distribución WSL. Usa Python 3.11 o posterior.
 
 ```bash
-git clone https://github.com/marcosfnmr/Anvil.git
-cd Anvil
-docker build -t anvil/plc-s7:dev ./plc
-docker build -t anvil/modbus-tcp:dev -f plc/Dockerfile.modbus ./plc
-docker build -t anvil/field:dev -f plc/Dockerfile.field ./plc
-docker build -t anvil/scada:dev -f plc/Dockerfile.scada ./plc
+./anvil install
+./anvil doctor
 ```
 
-El Compose predeterminado configura las imágenes runtime con nombres `:dev`.
-Si se construye otro tag, actualiza el entorno Compose para que el backend y su
-gateway autoricen la misma etiqueta. Las reglas de cada familia están descritas
-en las guías [S7](DEVICE_FIDELITY.md), [Modbus](MODBUS.md),
-[campo](FIELD_OBJECTS.md) y [SCADA](SCADA.md).
+Desde PowerShell en la carpeta del proyecto también puedes ejecutar
+`.\anvil.cmd install` y `.\anvil.cmd doctor` con WSL configurado.
+Las rutas de restauración deben ser accesibles desde WSL.
+
+Si el sistema de archivos pierde el permiso de ejecución usa `python3 anvil install`.
+El instalador construye las siete imágenes de simulación, el backend y la pasarela.
+Comprueba la conexión a Docker y espera a que la aplicación esté lista.
+En una máquina que ya tenga las bases fijadas por digest y la imagen de captura,
+`./anvil install --local-bases` evita consultar el registro para esas bases.
+La instalación de dependencias puede requerir conexión si faltan capas en caché.
 
 ## Primera cuenta y arranque
 
-Genera el secreto de bootstrap en la terminal. No lo escribas en el repositorio,
-en un escenario o en una captura:
-
-```bash
-export ANVIL_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
-docker compose up -d --build
-curl --fail http://localhost:8000/api/ready
-```
-
-Abre <http://localhost:8000/>. En una base sin usuarios, Anvil pide correo,
-contraseña y ese token. El correo es la identidad que tú eliges para la cuenta;
-el token es el valor de `ANVIL_BOOTSTRAP_TOKEN` generado en el paso anterior.
-No se envía por correo. El bootstrap solo sirve para crear la primera cuenta.
-
-Después de crear el administrador, retira el token del entorno y recrea el
-backend para que no siga disponible:
-
-```bash
-unset ANVIL_BOOTSTRAP_TOKEN
-docker compose up -d backend
-```
+Abre <http://127.0.0.1:8000/>. Si aún no hay usuarios, usa el valor de
+`ANVIL_BOOTSTRAP_TOKEN` de `.env` para crear el administrador. No compartas
+el archivo. Después ejecuta `./anvil finalize` para retirar el secreto y
+recrear el backend. El siguiente `./anvil start` también lo retira automáticamente.
+El puerto 8000 solo se publica en la interfaz local por defecto.
 
 En una base existente, inicia sesión con una cuenta creada por un administrador.
 Si olvidaste la contraseña, Anvil no envía un enlace de recuperación. Un admin
@@ -79,7 +67,7 @@ SQLite y la conexión al gateway Docker. OpenAPI está en
 Detén primero los escenarios desde Anvil y después para el backend:
 
 ```bash
-docker compose down
+./anvil stop
 ```
 
 No añadas `--volumes` si quieres mantener la base de datos. Las redes y

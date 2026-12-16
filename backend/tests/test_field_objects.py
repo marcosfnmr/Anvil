@@ -1231,6 +1231,20 @@ class FieldApiTests(unittest.TestCase):
         self.assertEqual(response.json()["containers"][0]["node_id"], "__anvil_field__")
         self.assertEqual(self.client.get(f'/api/scenarios/{created["id"]}').json()["status"], "running")
 
+    def test_process_clock_requires_running_and_audits_speed(self):
+        created = self.create()
+        sid = created["id"]
+        url = f"/api/scenarios/{sid}/field/clock"
+        self.assertEqual(self.client.post(url, json={"action": "pause"}).status_code, 409)
+        self.assertEqual(self.client.post(f"/api/scenarios/{sid}/deploy").status_code, 200)
+        with patch("routes.scenarios.field_operation", return_value={"seconds": 2}) as operation:
+            self.assertEqual(self.client.post(url, json={"action": "speed", "speed": 7}).status_code, 422)
+            response = self.client.post(url, json={"action": "speed", "speed": 5})
+            self.assertEqual(response.status_code, 200, response.text)
+            operation.assert_called_once_with(self.manager, sid, "clock", {"action": "speed", "speed": 5})
+        events = self.client.get(f"/api/scenarios/{sid}/audit-events").json()["events"]
+        self.assertIn("operator.process_clock", [event["event_type"] for event in events])
+
     def test_live_tank_demand_control_is_forwarded_and_audited(self):
         payload = api_tests.ScenarioApiTests.payload()
         payload.update({

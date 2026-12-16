@@ -64,6 +64,14 @@ def protect_sqlite_database_files(database_engine=engine) -> None:
 
 
 def create_db_and_tables(database_engine=engine) -> None:
+    # Revision 1 is the legacy schema after all idempotent upgrades below.
+    if database_engine.dialect.name == "sqlite":
+        with database_engine.connect() as connection:
+            revision = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
+            if revision > 1:
+                raise RuntimeError("Database created by a newer version of Anvil")
+            if revision == 1:
+                return
     SQLModel.metadata.create_all(database_engine)
     protocol_cursor_columns = {
         column["name"] for column in inspect(database_engine).get_columns("scenario_protocol_trace_cursors")
@@ -220,6 +228,10 @@ def create_db_and_tables(database_engine=engine) -> None:
     if "condition_since" not in hmi_alarm_columns:
         with database_engine.begin() as connection:
             connection.execute(text("ALTER TABLE scenario_hmi_alarm_states ADD COLUMN condition_since VARCHAR(40)"))
+
+    if database_engine.dialect.name == "sqlite":
+        with database_engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA user_version = 1")
 
 
 def get_session() -> Generator[Session, None, None]:

@@ -11,6 +11,8 @@ from collections import deque
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from process_dynamics import (Instrument, ThermalLine, ambient_temperature, approach,
+                              cycle_balance, thermal_sources)
 from hydraulic_solver import HydraulicEdge, HydraulicSolveError, solve_hydraulic_network
 
 FIELD_RUNTIME_CONTRACT_VERSION = 2
@@ -70,13 +72,27 @@ class FieldEngine:
         contract_version = config.get("contract_version", FIELD_RUNTIME_CONTRACT_VERSION)
         if type(contract_version) is not int or contract_version != FIELD_RUNTIME_CONTRACT_VERSION:
             raise ValueError(f"unsupported field runtime contract version: {contract_version}")
+        self.config = config
         self.clock = clock
+        self.cycle_gate = threading.Lock()
+        self.paused = False
+        self.speed = 1.0
+        self.tick_credit = 0
+        self.clock_epoch = 0
+        self.manual_steps = 0
+        self.instruments = {}
+        self.nodal_error = None
         self.started = clock()
         self.objects = {item["object_id"]: item for item in config["objects"]}
         self.connections = config.get("connections", [])
         self.process_connections = config.get("process_connections", [])
         self.hydraulic_connections = [link for link in self.process_connections
                                       if link["target"]["port"] not in {"measurement", "heat_input"}]
+        self.thermal_sources = thermal_sources(self.objects, self.hydraulic_connections)
+        self.supply_lines = {
+            oid: ThermalLine(item["supply_line_liters"], item.get("feed_temperature_c", 20.0))
+            for oid, item in self.objects.items() if item.get("supply_line_liters", 0) > 0
+        }
         self.thermal_connections = [link for link in self.process_connections
                                     if link["target"]["port"] == "heat_input"]
         self._ordered_process_connections, self._process_graph_acyclic = self._order_process_connections()
@@ -146,6 +162,7 @@ class FieldEngine:
         for oid, item in self.objects.items():
             if item["type"] != "analog_sensor":
                 continue
+            self.instruments[oid] = Instrument()
             seed = item.get("simulation", {}).get("seed")
             if seed is not None:
                 material = f"anvil-sensor-noise:{seed}:{oid}".encode("utf-8")
@@ -469,6 +486,7 @@ class FieldEngine:
                 max_iterations=160 if self._process_graph_acyclic else 60,
             )
         except HydraulicSolveError as exc:
+            self.nodal_error = str(exc)
             LOGGER.debug("nodal process solve declined: %s", exc)
             return None
         def node_net_out(node):
@@ -2399,6 +2417,7 @@ class FieldEngine:
         # Prefer one simultaneous pressure/flow solution for compatible
         # branched or cyclic networks. Unsupported configurations retain the
         # compatibility solver above.
+        self.nodal_error = None
         self._nodal_runtime_solution = self._solve_nodal_process_graph(outgoing)
 
     def _flow_capacity_budget(self):
@@ -2410,10 +2429,12 @@ class FieldEngine:
                        if item["type"] in {"pipe", "valve", "proportional_valve"})
         return max(ratings, default=0.0)
 
-    def step(self, synchronize=False, fixed_dt_seconds=None):
+    def step(self, synchronize=False, fixed_dt_seconds=None, *, hold_inputs=False):
         with self.frame_condition:
             barrier_started = time.monotonic()
-            if synchronize and self.expected_bridge_nodes:
+            if hold_inputs:
+                frames = {}
+            elif synchronize and self.expected_bridge_nodes:
                 barrier_deadline = barrier_started + self.synchronization_timeout_ms / 1000
                 while True:
                     now = self.clock()
@@ -2482,17 +2503,7 @@ class FieldEngine:
                     simulation = item.get("simulation", {})
                     ratio = (1 + math.sin(2 * math.pi * process_now / simulation["period_seconds"])) / 2 if simulation.get("mode") == "sine_wave" else .5
                     if not state["fault"] and simulation.get("mode") != "process":
-                        noise = simulation.get("noise", 0)
-                        rng = self.sensor_random[oid]
-                        if isinstance(rng, int):
-                            generation_seed = int.from_bytes(hashlib.sha256(
-                                f"{rng}:{self.generation + 1}".encode("ascii")).digest()[:8], "big")
-                            sample_rng = random.Random(generation_seed)
-                        else:
-                            sample_rng = rng
-                        perturbation = sample_rng.uniform(-1, 1) * noise * (hi - lo) if noise else 0.0
-                        value = lo + (hi - lo) * ratio + perturbation
-                        state["value"] = state["override"] if state["override"] is not None else min(hi, max(lo, value))
+                        self._measure(oid, lo + (hi - lo) * ratio, process_now)
                 elif item["type"] in {"digital_input", "alarm"}:
                     if not state["fault"]:
                         state["state"] = state["override"] if state["override"] is not None else item.get("initial_state", False)
@@ -2507,7 +2518,11 @@ class FieldEngine:
                     state["flow"] = 0.0
                 elif item["type"] == "variable_speed_drive":
                     if not state["fault"] and process_now - state["changed"] >= item.get("response_seconds", 0):
-                        state["speed_pct"] = state["command"]
+                        hours = state.get("operating_hours", 0.0) + (dt / 3600 if state["command"] else 0)
+                        state["operating_hours"] = hours
+                        state["wear_pct"] = min(100, hours * item.get("wear_pct_per_hour", 0))
+                        target = min(state["command"], 100 - state["wear_pct"])
+                        state["speed_pct"] = approach(state["speed_pct"], target, dt, item.get("inertia_seconds", 0))
                     state["state"] = state["speed_pct"] > 0
                     state["value"] = state["speed_pct"]
                     state["flow"] = item["max_flow_lpm"] * state["speed_pct"] / 100.0 if not state["fault"] else 0.0
@@ -2714,6 +2729,13 @@ class FieldEngine:
                 previous_iteration = current_iteration
 
             self._apply_nodal_solution_states(incoming, drained, mixer_inputs)
+            # Sample all upstream temperatures before updating any tank.
+            supply = {
+                oid: line.transfer(sum(incoming[oid].values()) * dt / 60,
+                                   self.states[self.thermal_sources[oid]]["temperature_c"]
+                                   if oid in self.thermal_sources else self.objects[oid].get("feed_temperature_c", 20.0))
+                for oid, line in self.supply_lines.items()
+            }
 
             for oid, item in self.objects.items():
                 if item["type"] == "reactor":
@@ -2750,7 +2772,22 @@ class FieldEngine:
                     for link in self.thermal_connections
                     if link["target"]["object_id"] == oid
                 )
-                if dt > 0 and heat_loss_per_min >= 0:
+                feed = supply.get(oid, item.get("feed_temperature_c", 20.0))
+                state["inlet_temperature_c"] = feed
+                if dt > 0 and oid in supply:
+                    # Drain at the old temperature, mix incoming water, then
+                    # apply supplied heat and ambient losses before overflow.
+                    retained = max(0, volume_before_step - outflow * dt / 60)
+                    added = inflow * dt / 60
+                    mixed_volume = retained + added
+                    if mixed_volume > 0:
+                        mixed = (retained * state["temperature_c"] + added * feed) / mixed_volume
+                        rise = heat_input_kw * dt / (4.186 * mixed_volume)
+                        ambient = ambient_temperature(item, process_now)
+                        state["temperature_c"] = approach(
+                            mixed + rise, ambient, dt, 60 / heat_loss_per_min
+                        ) if heat_loss_per_min else mixed + rise
+                elif dt > 0 and heat_loss_per_min >= 0:
                     if volume_before_step <= 0 and inflow > 0:
                         state["temperature_c"] = item.get("feed_temperature_c", 20.0)
                     else:
@@ -2759,8 +2796,7 @@ class FieldEngine:
                         heater_rate_c_per_min = (heat_input_kw * 60.0 / (4.186 * volume_before_step)
                                                  if volume_before_step > 0 else 0.0)
                         if thermal_rate_per_min > 0:
-                            ambient = item.get("ambient_temperature_c", 20.0)
-                            feed = item.get("feed_temperature_c", 20.0)
+                            ambient = ambient_temperature(item, process_now)
                             equilibrium = ((turnover_per_min * feed + heat_loss_per_min * ambient
                                             + heater_rate_c_per_min)
                                            / thermal_rate_per_min)
@@ -2774,6 +2810,8 @@ class FieldEngine:
                 state["overflow_liters"] += overflow_this_step
                 state["overflow_lpm"] = overflow_this_step * 60.0 / dt if dt > 0 else 0.0
                 state["volume_liters"] = min(item["capacity_liters"], max(0.0, unbounded_volume))
+                state["balance_error_liters"] = state["volume_liters"] + overflow_this_step - unbounded_volume
+                state["ambient_temperature_c"] = ambient_temperature(item, process_now)
                 state["value"] = 100.0 * state["volume_liters"] / item["capacity_liters"]
                 state["pressure_kpa"] = 9.80665 * (state["volume_liters"] / item["capacity_liters"]) * item.get("height_m", 2.0)
 
@@ -2800,10 +2838,76 @@ class FieldEngine:
                 mapped = (lo + min(100.0, max(0.0, measured)) * (hi - lo) / 100.0
                           if source_port == "level" else min(hi, max(lo, measured)))
                 if not sensor["fault"]:
-                    sensor["value"] = sensor["override"] if sensor["override"] is not None else mapped
+                    self._measure(item["object_id"], mapped, process_now)
+            self.balance = cycle_balance(self.objects, self.states, dt)
             self.generation += 1
             self.simulated_time = process_now
             self.process_cycle_metrics["simulated_time_seconds"] = round(process_now, 9)
+
+    def _measure(self, oid, raw, now):
+        state, item = self.states[oid], self.objects[oid]
+        settings = item.get("simulation", {})
+        lo, hi = item.get("min_value", 0), item.get("max_value", 100)
+        noise = settings.get("noise", 0)
+        if noise:
+            rng = self.sensor_random[oid]
+            if isinstance(rng, int):
+                seed = hashlib.sha256(f"{rng}:{self.generation + 1}".encode("ascii")).digest()[:8]
+                rng = random.Random(int.from_bytes(seed, "big"))
+            raw += rng.uniform(-1, 1) * noise * (hi - lo)
+        indicated = self.instruments[oid].read(raw, settings, now, lo, hi)
+        state["value"] = state["override"] if state["override"] is not None else indicated
+
+    def clock_state(self):
+        return {"paused": self.paused, "speed": self.speed, "seconds": round(self.simulated_time, 9),
+                "step_ms": self.cycle_ms, "epoch": self.clock_epoch, "steps": self.manual_steps}
+
+    def control_clock(self, payload):
+        # Serialize commands across the PLC barrier, which temporarily releases self.lock.
+        with self.cycle_gate, self.lock:
+            action = payload["action"]
+            if action == "speed":
+                speed = payload["speed"]
+                if type(speed) not in (int, float) or speed not in (0.1, 0.5, 1, 2, 5, 10):
+                    raise ValueError("Invalid process speed")
+                self.speed = speed
+                self.tick_credit = 0
+            elif action in ("pause", "resume"):
+                self.paused = action == "pause"
+            elif action == "step" and self.paused:
+                self.step(synchronize=True, fixed_dt_seconds=self.cycle_ms / 1000)
+                self.manual_steps += 1
+            elif action == "reset" and self.paused:
+                fresh = FieldEngine(self.config, self.clock)
+                # Retain transport sequence guards and locks used by HTTP threads.
+                for name in ("states", "sensor_random", "instruments", "supply_lines", "simulated_time",
+                             "generation", "process_cycle_metrics", "last_plc_synchronization",
+                             "_nodal_runtime_solution", "nodal_error", "balance", "_process_converged",
+                             "_last_process_iterations", "last_step"):
+                    setattr(self, name, getattr(fresh, name))
+                self.pending_frames.clear()
+                self.acknowledged_frames.clear()
+                self.tick_credit = 0
+                self.clock_epoch += 1
+                self.manual_steps = 0
+            else:
+                raise ValueError("Pause the process before stepping or resetting")
+            return self.clock_state()
+
+    def scheduled_cycle(self, period):
+        with self.cycle_gate:
+            if self.paused:
+                return False
+            self.tick_credit += round(self.speed * 10)
+            count, self.tick_credit = divmod(self.tick_credit, 10)
+            # Sample real I/O once per wall tick. Keep the physical integration
+            # interval constant even when advancing multiple virtual ticks.
+            for index in range(count):
+                if index == 0:
+                    self.step(synchronize=True, fixed_dt_seconds=period)
+                else:
+                    self.step(fixed_dt_seconds=period, hold_inputs=True)
+            return bool(count)
 
     def exchange(self, payload):
         node_id = payload["node_id"]
@@ -2895,6 +2999,7 @@ class FieldEngine:
                     if link["source"]["kind"] == "field" and link["target"]["node_id"] == node_id
                 },
                 "generation": self.generation,
+                "simulation_clock": self.clock_state(),
                 "output_scan_sequence": scan_sequence,
                 "bridge_request_sequence": request_sequence,
                 "bridge_session_id": session_id,
@@ -2996,6 +3101,13 @@ class FieldEngine:
                 },
                 "plc_synchronization": dict(self.last_plc_synchronization),
                 "process_cycle": dict(self.process_cycle_metrics),
+                "simulation_clock": self.clock_state(),
+                "balance": self.balance,
+                "hydraulics": {
+                    "method": "nodal" if self._nodal_runtime_solution else "compatibility",
+                    "fallback_reason": self.nodal_error,
+                    "residual": self._nodal_runtime_solution["solution"].residual if self._nodal_runtime_solution else None,
+                },
             }
 
 
@@ -3017,7 +3129,9 @@ def create_handler(engine):
                 if not 0 < length <= 1_048_576:
                     raise ValueError("invalid frame length")
                 payload = json.loads(self.rfile.read(length))
-                if self.path == "/exchange": result = engine.exchange(payload)
+                if self.path == "/clock" and self.client_address[0] == "127.0.0.1":
+                    result = engine.control_clock(payload)
+                elif self.path == "/exchange": result = engine.exchange(payload)
                 elif self.path == "/control": result = engine.control(payload)
                 else: self.send_error(404); return
                 self.respond(result)
@@ -3051,8 +3165,8 @@ def run_process_cycle(engine, stop_event, monotonic=time.monotonic):
         if stop_event.wait(max(0.0, deadline - now)):
             break
         cycle_started = monotonic()
-        engine.step(synchronize=True, fixed_dt_seconds=period)
-        engine.record_process_cycle(monotonic() - cycle_started)
+        if engine.scheduled_cycle(period):
+            engine.record_process_cycle(monotonic() - cycle_started)
         deadline += period
 
 

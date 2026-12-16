@@ -214,7 +214,7 @@ def _scenario_operate(path: str, method: str, role: str) -> bool:
     if method == "POST":
         if re.fullmatch(rf"/api/scenarios/{_ID}/exercises", path):
             return role == "instructor"
-        return bool(re.fullmatch(rf"/api/scenarios/{_ID}/(?:deploy|stop|restart|pause|resume|nodes/[^/]+/lifecycle|captures|exercises/{_ID}/(?:start|cancel)|field/[^/]+/control|plcs/[^/]+/write|modbus/[^/]+/write|hmi/[^/]+/(?:write|alarms/acknowledge)|scada/[^/]+/(?:write|alarms/acknowledge))", path))
+        return bool(re.fullmatch(rf"/api/scenarios/{_ID}/(?:deploy|stop|restart|pause|resume|nodes/[^/]+/lifecycle|captures|exercises/{_ID}/(?:start|cancel)|field/clock|field/[^/]+/control|plcs/[^/]+/write|modbus/[^/]+/write|hmi/[^/]+/(?:write|alarms/acknowledge)|scada/[^/]+/(?:write|alarms/acknowledge))", path))
     if method == "GET" and re.fullmatch(rf"/api/scenarios/{_ID}/logs", path):
         return True
     if method == "GET" and re.fullmatch(rf"/api/scenarios/{_ID}/node-operations", path):

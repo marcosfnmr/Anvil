@@ -199,27 +199,39 @@ revisar capacidad y tiempos del host.
 
 ## Actualización segura
 
-1. Detener desde la interfaz todos los escenarios en ejecución.
-2. Crear una copia de la base de datos.
-3. Descargar el código y reconstruir las imágenes.
-4. Comprobar readiness y logs.
+Detén los escenarios desde la interfaz antes de actualizar o restaurar.
+`./anvil update` reconstruye el código del directorio actual. Conserva tus
+cambios locales y no descarga revisiones de Git.
 
 ```bash
-mkdir -p backups
-docker compose stop backend
-cp data/anvil.db backups/anvil-before-upgrade.db
-git pull --ff-only
-docker build -t anvil/plc-s7:dev ./plc
-docker build -t anvil/modbus-tcp:dev -f plc/Dockerfile.modbus ./plc
-docker build -t anvil/scada:dev -f plc/Dockerfile.scada ./plc
-docker build -t anvil/egress-proxy:dev -f plc/Dockerfile.egress ./plc
-docker compose up -d --build
-curl --fail http://127.0.0.1:8000/api/ready
-docker compose logs --tail=100 backend
+./anvil status
+./anvil backup
+./anvil update
+./anvil doctor
+./anvil snapshots
 ```
 
-Si la actualización falla, detener el backend, restaurar la copia de SQLite y
-volver al commit anterior.
+El volumen Docker `anvil-data` del proyecto guarda SQLite en `/data/anvil.db`.
+En el primer arranque, si falta la base del volumen y existe `data/anvil.db`,
+el instalador detiene el backend, guarda una copia consistente, comprueba su
+integridad e importa los datos. El fichero de Windows queda como copia histórica.
+Las rutas `./anvil stop` y `./anvil start` conservan el volumen. Evita borrar
+volúmenes con Docker. La revisión de esquema se guarda en `PRAGMA user_version`.
+
+El backend guarda una copia diaria en UTC mientras está activo y conserva las
+siete últimas en el mismo volumen. Para sobrevivir a la pérdida de ese volumen
+haz también copias externas con `./anvil backup`. Se guardan en
+`~/.local/share/anvil/<proyecto>/backups`. Protege estos archivos porque
+incluyen usuarios, sesiones e información de escenarios sin cifrar.
+El respaldo cubre SQLite. Las imágenes y volúmenes de cada simulador son independientes.
+
+Para restaurar, elige una sola de las dos formas y sustituye la fecha o la ruta.
+El comando comprueba la copia, guarda la base anterior y verifica el nuevo arranque.
+
+```bash
+./anvil restore daily-2026-12-16.db --yes
+./anvil restore /ruta/a/una/copia.db --yes
+```
 
 ## Reconciliación
 

@@ -34,6 +34,8 @@ services:
       context: ./backend
     image: anvil/backend:dev
     environment:
+      ANVIL_BOOTSTRAP_TOKEN: ${ANVIL_BOOTSTRAP_TOKEN:-}
+      ANVIL_AUTO_BACKUP: "true"
       ANVIL_DATABASE_URL: sqlite:////data/anvil.db
       ANVIL_DATA_DIR: /data
       ANVIL_BACKEND_UID: ${ANVIL_BACKEND_UID:-65534}
@@ -64,9 +66,9 @@ services:
       docker-api:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${ANVIL_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     volumes:
-      - ./data:/data
+      - anvil-data:/data
     restart: unless-stopped
     stop_grace_period: 15s
     read_only: true
@@ -83,3 +85,6 @@ services:
 networks:
   docker-control:
     internal: true
+
+volumes:
+  anvil-data:

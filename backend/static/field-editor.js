@@ -75,6 +75,13 @@ export class FieldEditor {
     });
     inspector.addEventListener('change', e => this.change(e));
     inspector.addEventListener('click', e => this.action(e));
+    this.clockPanel = document.getElementById('process-clock');
+    this.clockPanel?.addEventListener('click', event => {
+      const action = event.target.closest('[data-clock]')?.dataset.clock;
+      if (action) this.changeClock({action});
+    });
+    document.getElementById('clock-speed')?.addEventListener('change', event =>
+      this.changeClock({action:'speed', speed:Number(event.target.value)}));
     this.timer = setInterval(() => this.poll(),1000);
   }
   select(field) { this.selected = field; this.render(); }
@@ -82,7 +89,7 @@ export class FieldEditor {
     const f = this.selected; if (!f) return;
     const running = this.getStatus() !== 'stopped';
     const devices = this.canvas.getDevices().filter(d => ['plc-s7','modbus-tcp'].includes(d.device_type));
-    const input = (key,label,type='number',bounds='') => `<label class="field"><span>${label}</span><input data-field-prop="${key}" type="${type}" value="${esc(f[key])}" ${type==='number'?`step="any" ${bounds}`:''}></label>`;
+    const input = (key,label,type='number',bounds='') => `<label class="field"><span>${label}</span><input data-field-prop="${key}" type="${type}" value="${esc(f[key] ?? (key === 'ambient_period_seconds' ? 86400 : 0))}" ${type==='number'?`step="any" ${bounds}`:''}></label>`;
     const simulationInput = (key,label,bounds) => `<label class="field"><span>${label}</span><input data-field-simulation-value="${key}" type="number" ${bounds} value="${esc(f.simulation[key] ?? '')}"></label>`;
     const zones = this.getZones?.() || [];
     const fieldRuntimeZone = zones.length ? (this.getFieldRuntimeZone?.() || f.zone_id || zones[0].zone_id) : "default";
@@ -93,6 +100,9 @@ export class FieldEditor {
     this.inspector.innerHTML = `<div class="inspector-form"><h2>${esc(labels[f.type])}</h2><p>${processBlock?'Bloque físico del proceso. Conecta sus puertos de caudal con tuberías, distribuidores, colectores o depósitos.':'Elemento de campo independiente. Conecta cada señal a un controlador.'}</p><fieldset ${running||this.canvas.locked?'disabled':''}><legend>Propiedades</legend><div class="field-grid">${input('name','Nombre','text')}
       ${zones.length ? `<label class="field"><span>Zona Purdue</span><select data-field-zone>${zones.map(z=>`<option value="${esc(z.zone_id)}" ${(f.zone_id || zones[0].zone_id)===z.zone_id?'selected':''}>${esc(z.name)} · ${esc(z.purdue_level)}</option>`).join('')}</select></label>` : ''}
       ${f.type === 'analog_sensor' ? `${input('min_value','Mínimo')}${input('max_value','Máximo')}${input('unit','Unidad','text')}<label class="field"><span>Simulación</span><select data-field-simulation><option value="constant" ${f.simulation.mode==='constant'?'selected':''}>Constante</option><option value="sine_wave" ${f.simulation.mode==='sine_wave'?'selected':''}>Onda sinusoidal</option><option value="process" ${f.simulation.mode==='process'?'selected':''}>Proceso físico</option></select></label>${f.simulation.mode==='sine_wave'? `<label class="field"><span>Periodo (s)</span><input type="number" min="0.1" step="any" data-field-period value="${f.simulation.period_seconds || 20}"></label>`:''}${simulationInput('noise','Ruido (0–1)','min="0" max="1" step="0.01"')}${simulationInput('seed','Semilla reproducible (0–4294967295)','min="0" max="4294967295" step="1"')}` : f.type === 'tank' ? `${input('capacity_liters','Capacidad (L)')}${input('height_m','Altura del depósito (m)')}${input('initial_level_liters','Nivel inicial (L)')}${input('outlet_flow_lpm','Caudal de salida (L/min)')}${input('leak_flow_lpm','Fuga (L/min)')}${input('demand_flow_lpm','Demanda inicial (L/min)')}${input('initial_temperature_c','Temperatura inicial (°C)')}${input('feed_temperature_c','Temperatura de alimentación (°C)')}${input('ambient_temperature_c','Temperatura ambiente (°C)')}${input('heat_loss_rate_per_min','Coeficiente de pérdida térmica (1/min)')}` : f.type==='heater' ? `${input('max_power_kw','Potencia térmica (kW)','number','min="0" max="100000"')}<p>Introduce un valor mayor que 0. La potencia se aplica al depósito unido por el puerto de proceso.</p>` : f.type === 'pipe' ? `${input('elevation_change_m','Desnivel del tramo (m; + sube, − baja)','number','min="-10000" max="10000"')}<label class="field"><span>Modelo de pérdida</span><select data-field-prop="loss_model"><option value="nominal" ${(f.loss_model||'nominal')==='nominal'?'selected':''}>Pérdida nominal</option><option value="darcy_weisbach" ${f.loss_model==='darcy_weisbach'?'selected':''}>Darcy–Weisbach por geometría</option></select></label>${input('diameter_mm','Diámetro interior (mm)','number','min="0.01" max="10000"')}${f.loss_model==='darcy_weisbach' ? `${input('length_m','Longitud (m)','number','min="0.01" max="1000000"')}${input('roughness_mm','Rugosidad absoluta (mm)','number','min="0" max="1000"')}<p>La pérdida se calcula para cada caudal con Darcy–Weisbach; usa 64/Re en régimen laminar, Haaland en turbulento e interpola en la transición.</p>` : input('pressure_drop_kpa','Pérdida de presión nominal al caudal máximo (kPa)')}${input('minor_loss_coefficient','Coeficiente de pérdidas locales K','number','min="0" max="1000000"')}${input('max_flow_lpm','Caudal máximo (L/min)')}<p>K resume accesorios del tramo (codos, entradas, tes); la pérdida depende de la velocidad y el diámetro interior.</p>` : f.type==='flow_splitter' ? '<label class="field"><span>Modo de reparto</span><select data-field-prop="split_mode"><option value="ratio" '+((f.split_mode||'ratio')==='ratio'?'selected':'')+'>Porcentaje configurado</option><option value="pressure_balanced" '+(f.split_mode==='pressure_balanced'?'selected':'')+'>Equilibrio de presión hacia depósitos</option></select></label>'+(f.split_mode==='pressure_balanced'?'<p>El runtime equilibra las presiones en rutas simples a depósitos. Para otros circuitos se conserva el reparto porcentual.</p>':input('split_ratio_pct','Caudal hacia rama A (%)','number','min="0" max="100"')) : f.type==='reactor' ? `${input('volume_liters','Volumen efectivo (L)')}${input('initial_concentration_mg_l','Concentración inicial (mg/L)')}${input('feed_concentration_mg_l','Concentración de entrada (mg/L)')}${input('reaction_rate_per_min','Constante de decaimiento (1/min)')}<p>Modelo ideal isotermo de tanque perfectamente mezclado (CSTR), con una sola especie y reacción de primer orden.</p>` : f.type==='proportional_valve' ? `${input('initial_opening_pct','Apertura inicial (%)','number','min="0" max="100"')}${input('flow_rate_lpm','Caudal máximo (L/min)')}${input('pressure_drop_kpa','Pérdida de presión nominal (kPa)')}` : f.type==='valve' ? `${input('flow_rate_lpm','Caudal máximo (L/min)')}${input('pressure_drop_kpa','Pérdida de presión nominal (kPa)')}` : f.type==='variable_speed_drive' ? `${input('initial_speed_pct','Velocidad inicial (%)','number','min="0" max="100"')}${input('max_flow_lpm','Caudal máximo (L/min)')}${input('max_head_kpa','Presión nominal de descarga (kPa)')}` : f.type==='flow_mixer' ? `${input('pressure_drop_kpa','Pérdida nominal a caudal de referencia (kPa)','number','min="0"')}${input('reference_flow_lpm','Caudal de referencia (L/min)','number','min="0.001"')}<p>La pérdida es cuadrática sobre el caudal total del colector. Cero conserva el comportamiento anterior.</p>` : `<label class="field"><span>Estado inicial</span><select data-field-initial><option value="false" ${!f.initial_state?'selected':''}>Inactivo / cerrado</option><option value="true" ${f.initial_state?'selected':''}>Activo / abierto</option></select></label>`}
+      ${f.type==='analog_sensor' ? `${simulationInput('gain','Ganancia (1 por defecto)','min="0" max="100" step="any"')}${simulationInput('offset','Ajuste de cero','step="any"')}${simulationInput('drift_per_hour','Deriva por hora','step="any"')}${simulationInput('deadband','Banda muerta','min="0" step="any"')}${simulationInput('delay_seconds','Retardo de señal (s)','min="0" max="30" step="any"')}` : ''}
+      ${f.type==='variable_speed_drive' ? `${input('inertia_seconds','Inercia (s)')}${input('wear_pct_per_hour','Desgaste (%/h)')}` : ''}
+      ${f.type==='tank' ? `${input('supply_line_liters','Volumen térmico de la entrada (L, 0 desactiva)','number','min="0" max="1000000"')}${input('ambient_amplitude_c','Oscilación ambiental (°C)')}${input('ambient_period_seconds','Periodo ambiental (s)')}` : ''}
       ${['valve','proportional_valve','variable_speed_drive','motor','pump','heater'].includes(f.type) ? input('response_seconds','Tiempo de respuesta (s)','number','min="0" max="3600"') : ''}
       ${f.type==='pump'?`${input('flow_min','Caudal mínimo')}${input('flow_max','Caudal máximo')}${input('max_head_kpa','Presión de cierre (kPa)')}<label class="field"><span>Curva de bomba</span><select data-field-curve><option value="constant_head" ${(f.curve_model||'constant_head')==='constant_head'?'selected':''}>Presión constante</option><option value="quadratic" ${f.curve_model==='quadratic'?'selected':''}>Cuadrática</option></select><small>La cuadrática usa esta presión a caudal cero y el caudal máximo como punto de presión cero.</small></label>${input('unit','Unidad','text')}`:''}</div></fieldset>
       <fieldset ${running||this.canvas.locked?'disabled':''}><legend>Conexiones de señales PLC</legend>${ports(f).map(p => {
@@ -252,6 +262,45 @@ export class FieldEditor {
       return `<g class="map-link ${type==='process'?'field-process':'field-signal'} ${quality.get(l.connection_id)||''} ${routeState}" data-signal-id="${esc(l.connection_id)}"><path d="M${x},${y} C${c1.x},${c1.y} ${c2.x},${c2.y} ${u},${v}" marker-end="url(#field-arrow)"/><text x="${(x+u)/2}" y="${(y+v)/2-8}">${esc(label)}${type==='signal'?` → ${esc(l.source.address||l.target.address)}${routeLabel}`:''}</text></g>`;
     }).join('');
   }
+  async changeClock(command) {
+    if (this.clockPending || this.isDirty() || !this.canOperate?.() || this.getStatus() !== 'running') return;
+    if (command.action === 'reset' && !confirm('¿Restablecer el estado físico inicial? Se conservarán el programa del PLC y el histórico.')) return;
+    this.clockPending = true;
+    const sid = this.getScenarioId();
+    try {
+      const clock = await this.request('/field/clock', command);
+      if (sid === this.getScenarioId()) this.displayClock({...this.snapshot, simulation_clock:clock});
+    } catch (error) {
+      this.onError(error.message);
+    } finally {
+      this.clockPending = false;
+      await this.poll();
+    }
+  }
+  displayClock(snapshot) {
+    if (!this.clockPanel) return;
+    const clock = snapshot?.simulation_clock;
+    this.clockPanel.hidden = !clock;
+    if (!clock) return;
+    const allowed = this.canOperate?.() && this.getStatus() === 'running' && !this.isDirty();
+    document.getElementById('clock-readout').textContent =
+      (clock.paused ? 'En pausa' : 'En marcha') + ' · ' + clock.seconds.toFixed(2) + ' s · ' + clock.step_ms + ' ms/ciclo';
+    const speed = document.getElementById('clock-speed');
+    if (document.activeElement !== speed) speed.value = String(clock.speed);
+    speed.disabled = !allowed;
+    for (const button of this.clockPanel.querySelectorAll('[data-clock]')) {
+      const action = button.dataset.clock;
+      button.hidden = action === (clock.paused ? 'pause' : 'resume');
+      button.disabled = !allowed || (!clock.paused && ['reset','step'].includes(action));
+    }
+    const balance = snapshot.balance;
+    document.getElementById('clock-physics').textContent = balance ?
+      (snapshot.hydraulics?.method === 'nodal' ? 'Cálculo nodal' : 'Cálculo de compatibilidad') +
+      ' · ' + balance.stored_liters.toFixed(2) + ' L almacenados · ' +
+      balance.overflow_liters.toFixed(2) + ' L desbordados · error máx. ' +
+      balance.max_tank_error_liters.toExponential(1) + ' L · trabajo hidráulico ' +
+      balance.hydraulic_work_j.toFixed(2) + ' J · calor aportado ' + balance.heater_input_j.toFixed(2) + ' J por ciclo' : '';
+  }
   async control(value) {
     if(this.isDirty())throw new Error('Guarda los cambios antes de operar el escenario.');
     await this.request(`/field/${encodeURIComponent(this.selected.object_id)}/control`,value);await this.poll();
@@ -264,7 +313,7 @@ export class FieldEditor {
     const sid=this.getScenarioId(),fields=this.canvas.getFieldObjects();
     if(this.busy)return;
     const running=sid && ['running','partial','error'].includes(this.getStatus()) && !this.isDirty();
-    if(!fields.length)return;
+    if(!fields.length){this.displayClock(null);return;}
     if(!running) {
       this.snapshot=null;
       const reason=!sid?'Guarda el escenario para iniciar la simulación.':this.isDirty()?'Hay cambios sin guardar · guarda y despliega para obtener lecturas.':this.getStatus()==='paused'?'Escenario en pausa · reanuda para obtener lecturas.':'Escenario detenido · despliega para obtener lecturas.';
@@ -277,9 +326,12 @@ export class FieldEditor {
     finally{this.busy=false;}
   }
   showValues(snapshot,message,missingQuality='waiting') {
+    this.displayClock(snapshot);
     const solverStatus = document.getElementById('process-runtime-status');
     const solver = snapshot?.process_solver;
     const warnings = [];
+    if (snapshot?.hydraulics?.fallback_reason) warnings.push('Cálculo nodal no disponible. Se usa el método de compatibilidad. ' + snapshot.hydraulics.fallback_reason);
+    if (snapshot?.balance?.max_tank_error_liters > 1e-6) warnings.push('Revisa el balance de volumen de los depósitos.');
     if (solver?.converged === false) {
       warnings.push(`El modelo de proceso no alcanzó estabilidad (${solver.iterations}/${solver.iteration_limit} pasadas). Los valores mostrados son el último estado calculado, no una solución convergida.`);
     }
@@ -302,7 +354,7 @@ export class FieldEditor {
       if(!state) {output.dataset.quality=missingQuality;output.textContent=message||'Esperando la primera lectura.';continue;}
       const links=this.canvas.signalConnections.filter(l=>[l.source,l.target].some(e=>e.object_id===f.object_id));
       const qualities=snapshot.connections.filter(q=>links.some(l=>l.connection_id===q.connection_id)).map(q=>q.quality);
-      const valueText=f.type==='analog_sensor'?`${Number(state.value).toFixed(2)} ${f.unit}`:f.type==='reactor'?`Caudal ${Number(state.process_in).toFixed(1)} L/min · concentración ${Number(state.concentration_mg_l).toFixed(2)} mg/L`:f.type==='tank'?`Nivel ${Number(state.value).toFixed(1)} % · ${Number(state.volume_liters).toFixed(1)} L · ${Number(state.pressure_kpa).toFixed(2)} kPa · ${Number(state.temperature_c).toFixed(1)} °C · entrada ${Number(state.inflow_lpm).toFixed(1)} L/min · salida ${Number(state.outflow_lpm).toFixed(1)} L/min${Number(state.effective_demand_lpm)>0?' · demanda '+Number(state.effective_demand_lpm).toFixed(1)+' L/min':''}${Number(state.leak_lpm)>0?' · fuga '+Number(state.leak_lpm).toFixed(1)+' L/min':''}${Number(state.overflow_liters)>0?' · rebose '+Number(state.overflow_lpm).toFixed(1)+' L/min ('+Number(state.overflow_liters).toFixed(1)+' L acumulados)':''}`:f.type==='pipe'?`Caudal ${Number(state.flow).toFixed(1)} L/min · presión entrada ${Number(state.pressure_in_kpa).toFixed(1)} kPa · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa · presión salida ${Number(state.pressure_kpa).toFixed(1)} kPa`:f.type==='flow_splitter'?`Entrada ${Number(state.process_in).toFixed(1)} L/min · rama A ${Number(state.process_out_a).toFixed(1)} L/min · rama B ${Number(state.process_out_b).toFixed(1)} L/min`:f.type==='flow_mixer'?`Entrada A ${Number(state.process_in_a).toFixed(1)} L/min · entrada B ${Number(state.process_in_b).toFixed(1)} L/min · salida ${Number(state.flow).toFixed(1)} L/min · presión ${Number(state.pressure_kpa).toFixed(1)} kPa · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa`:f.type==='proportional_valve'?`Apertura ${Number(state.opening_pct).toFixed(1)} % · consigna ${Number(state.command).toFixed(1)} % · caudal ${Number(state.flow).toFixed(1)} L/min · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa`:f.type==='valve'?`${state.state?'Abierta':'Cerrada'} · caudal ${Number(state.flow).toFixed(1)} L/min · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa`:f.type==='variable_speed_drive'?`Velocidad ${Number(state.speed_pct).toFixed(1)} % · consigna ${Number(state.command).toFixed(1)} % · caudal ${Number(state.flow).toFixed(1)} L/min · presión ${Number(state.pressure_kpa).toFixed(1)} kPa`:`${state.state?'Activo / abierto':'Inactivo / cerrado'}${['valve','motor','pump'].includes(f.type)?' · orden '+(state.command?'activa':'inactiva'):''}${f.type==='pump'?' · '+state.flow+' '+f.unit+' · presión '+Number(state.pressure_kpa).toFixed(1)+' kPa':''}${f.type==='heater'?' · potencia '+Number(state.heat_kw).toFixed(2)+' kW':''}${state.fault&&!['analog_sensor','digital_input','alarm'].includes(f.type)?' · FALLO SIMULADO / ATASCO':''}`;
+      const valueText=f.type==='analog_sensor'?`${Number(state.value).toFixed(2)} ${f.unit}`:f.type==='reactor'?`Caudal ${Number(state.process_in).toFixed(1)} L/min · concentración ${Number(state.concentration_mg_l).toFixed(2)} mg/L`:f.type==='tank'?`Nivel ${Number(state.value).toFixed(1)} % · ${Number(state.volume_liters).toFixed(1)} L · ${Number(state.pressure_kpa).toFixed(2)} kPa · ${Number(state.temperature_c).toFixed(1)} °C · alimentación ${Number(state.inlet_temperature_c ?? f.feed_temperature_c ?? 20).toFixed(1)} °C · entrada ${Number(state.inflow_lpm).toFixed(1)} L/min · salida ${Number(state.outflow_lpm).toFixed(1)} L/min${Number(state.effective_demand_lpm)>0?' · demanda '+Number(state.effective_demand_lpm).toFixed(1)+' L/min':''}${Number(state.leak_lpm)>0?' · fuga '+Number(state.leak_lpm).toFixed(1)+' L/min':''}${Number(state.overflow_liters)>0?' · rebose '+Number(state.overflow_lpm).toFixed(1)+' L/min ('+Number(state.overflow_liters).toFixed(1)+' L acumulados)':''}`:f.type==='pipe'?`Caudal ${Number(state.flow).toFixed(1)} L/min · presión entrada ${Number(state.pressure_in_kpa).toFixed(1)} kPa · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa · presión salida ${Number(state.pressure_kpa).toFixed(1)} kPa`:f.type==='flow_splitter'?`Entrada ${Number(state.process_in).toFixed(1)} L/min · rama A ${Number(state.process_out_a).toFixed(1)} L/min · rama B ${Number(state.process_out_b).toFixed(1)} L/min`:f.type==='flow_mixer'?`Entrada A ${Number(state.process_in_a).toFixed(1)} L/min · entrada B ${Number(state.process_in_b).toFixed(1)} L/min · salida ${Number(state.flow).toFixed(1)} L/min · presión ${Number(state.pressure_kpa).toFixed(1)} kPa · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa`:f.type==='proportional_valve'?`Apertura ${Number(state.opening_pct).toFixed(1)} % · consigna ${Number(state.command).toFixed(1)} % · caudal ${Number(state.flow).toFixed(1)} L/min · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa`:f.type==='valve'?`${state.state?'Abierta':'Cerrada'} · caudal ${Number(state.flow).toFixed(1)} L/min · ΔP ${Number(state.pressure_drop_kpa).toFixed(1)} kPa`:f.type==='variable_speed_drive'?`Velocidad ${Number(state.speed_pct).toFixed(1)} % · consigna ${Number(state.command).toFixed(1)} % · caudal ${Number(state.flow).toFixed(1)} L/min · presión ${Number(state.pressure_kpa).toFixed(1)} kPa`:`${state.state?'Activo / abierto':'Inactivo / cerrado'}${['valve','motor','pump'].includes(f.type)?' · orden '+(state.command?'activa':'inactiva'):''}${f.type==='pump'?' · '+state.flow+' '+f.unit+' · presión '+Number(state.pressure_kpa).toFixed(1)+' kPa':''}${f.type==='heater'?' · potencia '+Number(state.heat_kw).toFixed(2)+' kW':''}${state.fault&&!['analog_sensor','digital_input','alarm'].includes(f.type)?' · FALLO SIMULADO / ATASCO':''}`;
       const quality=state.fault?'fault':qualities.includes('error')?'error':qualities.includes('stale')?'stale':qualities.some(q=>q!=='good')?'waiting':'good';
       output.dataset.quality=quality;
       output.textContent=valueText;

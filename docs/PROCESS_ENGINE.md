@@ -277,3 +277,36 @@ salida del PLC a la válvula. Despliega el escenario y verifica por separado:
 Docker; `integration/field_route_smoke.py` prueba intercambio de señales
 PLC↔campo a través de zonas. Ninguna de las dos es una validación frente a
 instrumentación o planta física.
+
+
+## Reloj virtual y calidad física
+
+Con el escenario en marcha y objetos de campo, abre **Ritmo del proceso**.
+Los operadores pueden pausar, reanudar, reiniciar la planta en pausa y avanzar
+un ciclo. Las velocidades son ×0,1, ×0,5, ×1, ×2, ×5 y ×10. El motor conserva
+el intervalo de integración y mantiene las entradas durante los subpasos.
+Los temporizadores S7 enlazados siguen la escala al recibirla por el puente.
+Los equipos externos, comunicaciones, SCADA y ejercicios siguen en tiempo real.
+Un reinicio vuelve al estado físico de diseño y conserva el programa y la memoria
+del PLC. Para repetir el ruido configura una semilla y usa las mismas entradas.
+No hay sincronización determinista entre todos los contenedores.
+
+El inspector permite calibrar sensores, configurar deriva, banda muerta y retardo
+de medida, inercia y desgaste del variador, y una oscilación ambiental en depósitos.
+El desgaste reduce el techo de velocidad por hora de marcha y la inercia sigue
+una respuesta de primer orden. El retardo se expresa en segundos simulados y se
+cuantiza al ciclo. No representa el tiempo de residencia del fluido en la tubería.
+
+El panel identifica el método hidráulico y avisa si el cálculo nodal falla.
+El balance muestra el volumen almacenado, reboses, error de almacenamiento por
+depósito, trabajo hidráulico y calor suministrado en el ciclo. Son indicadores
+locales. No certifican el balance energético completo de la instalación.
+
+Para activar el transporte térmico, indica el volumen interior de la línea de
+entrada del depósito receptor en litros. El agua inicial está a la temperatura
+de alimentación. La línea desplaza el volumen realmente bombeado en orden de
+entrada. La fuente térmica puede ser otro depósito conectado en serie mediante
+válvulas, tuberías o bombas. Si hay un mezclador o no se encuentra un depósito
+aguas arriba, se usa la temperatura de alimentación configurada. Con cero litros
+se conserva el modelo anterior. La línea agrupa las dos porciones más antiguas
+al superar 256, conservando su volumen y calor sensible.
