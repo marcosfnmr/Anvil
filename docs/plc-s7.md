@@ -244,6 +244,25 @@ por compatibilidad habitual el ejemplo usa rack 0 y slot 1. Son configuración
 del endpoint del simulador y no representan una CPU, bastidor o módulo físico
 instalado.
 
+### Identidad consultada por clientes S7
+
+El servidor Snap7 responde a consultas estándar de identificación y estado
+(`get_cpu_info`, `get_cpu_state`, `get_order_code`, `get_cp_info` y
+`get_protection`). El campo `cpu_profile` selecciona qué identidad publica:
+
+- `s7-315-2-pn-dp` (predeterminado por compatibilidad): usa los datos de
+  identificación incluidos por Snap7 para el perfil CPU 315-2 PN/DP. Sus
+  cadenas y número de serie son valores de plantilla del emulador; no prueban
+  que el servidor sea hardware Siemens.
+- `anvil-s7-simulator`: anuncia `Anvil S7 Simulator`, código
+  `ANVIL-S7-SIM`, copyright `Anvil sim; not Siemens` y un serial sintético,
+  estable y distinto por `node_id`.
+
+El perfil modifica solo los registros SZL de identificación; no instala
+firmware, no cambia la memoria ni habilita servicios S7 adicionales. Ambos
+perfiles se consultan por el mismo cliente Snap7. El inspector permite elegir
+el perfil y la API lo valida al guardar.
+
 Los nodos de un escenario se conectan por nombre/IP en sus redes Docker. Por
 defecto el puerto S7 no se publica en el host. HMI/SCADA hablan con el PLC desde
 un contenedor del escenario. Para conectar una herramienta de tu ordenador,
@@ -258,7 +277,7 @@ byte, bit, tipo y dirección de operación.
 
 | Área | Uso habitual | Cómo la trata Anvil |
 | --- | --- | --- |
-| `DB` (data block) | Datos organizados en bloques de datos | Un DB concreto puede incluir BOOL/REAL y componentes soportados. El inspector calcula el offset de componentes heredados; `io_channel` puede fijar offsets. |
+| `DB` (data block) | Datos organizados en bloques de datos | Componentes BOOL/REAL heredados y `io_channel` comparten el espacio del DB; todos aceptan offset explícito o asignación automática. |
 | `M` (merker/flags) | Memoria interna de marcas | Canales BOOL/REAL configurables; se valida solape y tamaño. |
 | `I` (inputs) | Imagen de entradas del PLC | Canales de entrada BOOL/REAL, de solo lectura desde rutas gestionadas de Anvil. |
 | `Q` (outputs) | Imagen de salidas del PLC | Canales de salida BOOL/REAL compatibles, sujeto a mapa/permisos de la API. |
@@ -278,12 +297,18 @@ el nombre no mueve la dirección ni crea una asociación con el sensor. Un
 cliente S7 externo direcciona el área y los bytes, no el nombre que aparece en
 el inspector.
 
-Los offsets pueden resolverse automáticamente o configurarse en `io_channel`.
-Anvil rechaza solapes, canales fuera de `db_size`, REAL desalineados según su
-validador y direcciones/tipos incompatibles. La asignación automática es un
-mapa concreto guardado con el escenario; si reordenas canales, revisa el mapa
-y las conexiones. Las direcciones de bloques heredados de componentes no se
-editan igual que las de `io_channel`.
+Los componentes S7 aceptan byte explícito y, para BOOL, bit explícito; si se
+omite, Anvil asigna la siguiente dirección compatible. El inspector aplica esto
+a válvulas, motores, entradas digitales, alarmas, bombas, sensores REAL,
+entradas remotas BOOL/REAL y `io_channel`. Una bomba reserva una orden BOOL en
+el byte configurado y un caudal REAL dos bytes después. Los REAL deben comenzar
+en byte par. Anvil rechaza solapes entre componentes heredados y canales,
+direcciones fuera de `db_size` y formas de dirección incompatibles. La
+asignación automática es un mapa concreto que convive con offsets explícitos;
+si reordenas o mueves puntos, vuelve a revisar el mapa y las conexiones.
+Los bloques de lógica usan las señales configuradas; sus datos internos no
+constituyen un mapa simbólico TIA editable y sus direcciones derivadas no se
+pueden configurar de forma independiente.
 
 ## Entradas, salidas, permiso y autoridad
 
@@ -410,8 +435,11 @@ Los valores del esquema de PLC que suelen requerir decisión son:
 | Campo | Valor/intervalo del esquema | Efecto |
 | --- | --- | --- |
 | `rack`, `slot` | 0/1 por defecto, enteros no negativos | Parámetros para clientes S7; no crean hardware. |
+| `cpu_profile` | `s7-315-2-pn-dp` (predeterminado) o `anvil-s7-simulator` | Selecciona los datos SZL de identificación de CPU que devuelve Snap7. |
 | `db_size` | 32 bytes por defecto, mayor que cero | Límite de memoria DB que el validador asigna a componentes. |
 | `scan_cycle_ms` | 100 ms por defecto, 10–5000 ms | Cadencia nominal de simulación/lógica. No es garantía temporal. |
+| `scan_jitter_ms` | 0 ms por defecto, 0–10000 ms | Retardo adicional variable, limitado por máximo, que se suma al intervalo del scan. |
+| `scan_jitter_distribution`, `scan_jitter_seed` | `deterministic`, semilla 0 | Repite una secuencia determinista o selecciona perfiles uniforme/normal con una semilla. |
 | `response_delay_ms` | 0 ms por defecto, 0–10000 ms | Retraso de respuesta a operaciones S7 modeladas. |
 | `response_jitter_ms` | 0 ms por defecto, 0–10000 ms | Variación pseudoaleatoria acotada; perfil/semilla controlan repetibilidad. |
 | `response_jitter_distribution`, `response_jitter_seed` | `deterministic`, semilla 0 por defecto | El esquema también admite distribuciones `uniform` y `normal`; comprueba el perfil de jitter en el inspector/API. |

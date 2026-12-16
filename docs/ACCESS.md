@@ -96,6 +96,30 @@ un acceso desde un peer no autorizado y ejecuta `docker compose down` para ese
 proyecto al finalizar. Requiere Docker Compose v2 con soporte para `gw_priority`
 y puertos loopback libres.
 
+### Comprobar publicación en una interfaz no-loopback desde un peer Docker
+
+En un Docker Engine Linux con red `bridge` predeterminada, el probe puede enlazar
+los relays a la IPv4 gateway de ese bridge (`172.17.0.1` en la configuración
+habitual) y, además de probar desde el host, lanzar clientes temporales dentro
+de contenedores separados conectados a dicho bridge. Así se comprueba que el
+binding no-loopback y ambos protocolos son alcanzables fuera de la red del
+escenario. Los contenedores de prueba usan UID 65534, FS de solo lectura, sin
+capabilities ni puertos publicados. No equivale a probar desde una interfaz LAN
+ni desde otra máquina.
+
+```bash
+ANVIL_PLC_IMAGE=anvil/plc-s7:host-access-test \
+ANVIL_MODBUS_IMAGE=anvil/modbus-tcp:host-access-test \
+ANVIL_INGRESS_IMAGE=anvil/protocol-ingress:host-access-test \
+ANVIL_VERIFY_BRIDGE_PEER=1 \
+PYTHONPATH=backend /tmp/anvil-access-test-env/bin/python integration/external_protocol_probe.py
+```
+
+El 2026-10-19 pasó en Docker Engine 29.8.1 con imágenes locales existentes
+`ca07-audit-20261019`: host y peer bridge leyeron/escribieron DB S7 y coil
+Modbus a través del binding `172.17.0.1`. El script eliminó peers y escenario.
+La aceptación desde otra máquina o una interfaz LAN sigue pendiente.
+
 Para repetirlo a través de un gateway temporal de prueba ya iniciado en
 `127.0.0.1:12375`, añade `DOCKER_HOST=tcp://127.0.0.1:12375` a la ejecución y
 configura ese gateway con las tres imágenes anteriores en su allowlist. Si el

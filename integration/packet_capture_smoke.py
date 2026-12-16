@@ -146,6 +146,32 @@ def main() -> None:
             if capture_containers:
                 raise AssertionError("Capture sidecar was not removed after export")
             print(f"PASS: pair capture includes peer IP and TCP/102 in {len(payload)} PCAP bytes; evidence audit exported and sidecar removed")
+
+            zone_id = next(container for container in manager._scenario_containers(scenario_id)
+                           if container.labels.get("anvil.node_id") == "client").labels["anvil.zone_id"]
+            segment_started = api.post(f"/api/scenarios/{scenario_id}/captures", json={"zone_id": zone_id})
+            if segment_started.status_code != 202 or segment_started.json().get("scope") != "segment":
+                raise AssertionError(f"Segment capture start failed: {segment_started.status_code} {segment_started.text}")
+            time.sleep(1.0)  # The receiver keeps generating S7 traffic on the captured bridge.
+            segment_capture_id = segment_started.json()["capture_id"]
+            segment_export = api.get(f"/api/scenarios/{scenario_id}/captures/{segment_capture_id}/pcap")
+            if segment_export.status_code != 200:
+                raise AssertionError(f"Segment PCAP export failed: {segment_export.status_code} {segment_export.text}")
+            segment_payload = segment_export.content
+            if len(segment_payload) < 40 or segment_payload[:4] not in {
+                b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d",
+            }:
+                raise AssertionError(f"Segment export is not a valid packet capture: {len(segment_payload)} bytes")
+            segment_link_type, segment_ports, segment_hosts = pcap_tcp_observations(segment_payload)
+            if not any(102 in pair for pair in segment_ports):
+                raise AssertionError(f"Segment PCAP contains no captured S7 TCP/102 packets; link_type={segment_link_type}, ports={segment_ports}")
+            if not peer_addresses.intersection(segment_hosts):
+                raise AssertionError(f"Segment PCAP contains no scenario peer traffic; peer_addresses={peer_addresses}, hosts={segment_hosts}")
+            capture_containers = [container for container in manager._scenario_containers(scenario_id)
+                                  if container.labels.get("anvil.role") == "packet-capture"]
+            if capture_containers:
+                raise AssertionError("Segment capture sidecar was not removed after export")
+            print(f"PASS: segment bridge capture includes peer IP and TCP/102 in {len(segment_payload)} PCAP bytes; sidecar removed")
     finally:
         if scenario_id:
             try:

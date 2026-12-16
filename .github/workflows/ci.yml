@@ -25,15 +25,22 @@ jobs:
             backend/requirements.lock
             plc/requirements.lock
             plc/requirements.modbus.lock
+            integration/requirements.lock
+            requirements-docs.txt
 
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r backend/requirements-dev.lock -r plc/requirements.lock -r plc/requirements.modbus.lock
+          python -m pip install -r backend/requirements-dev.lock -r plc/requirements.lock -r plc/requirements.modbus.lock -r integration/requirements.lock
+
+      - name: Build strict documentation site
+        run: |
+          python -m pip install -r requirements-docs.txt
+          python tools/build_docs.py --site-dir /tmp/anvil-docs-site
 
       - name: Install browser test runtime
         run: |
-          npm install --prefix /tmp/anvil-playwright --no-save playwright@1.55.0
+          npm install --prefix /tmp/anvil-playwright --no-save playwright@1.55.0 axe-core@4.14.0
           node /tmp/anvil-playwright/node_modules/playwright/cli.js install --with-deps chromium
 
       - name: Compile Python sources
@@ -41,6 +48,8 @@ jobs:
 
       - name: Run unit tests
         run: |
+          node --test backend/tests/plc-control-links.test.mjs
+          node integration/api_error_test.mjs
           node integration/scada_trend_test.mjs
           python -m unittest discover -s plc/tests -v
           python -m unittest discover -s backend/tests -v
@@ -81,6 +90,12 @@ jobs:
           docker build -t anvil/scada:ci -f plc/Dockerfile.scada ./plc
           docker build -t anvil/backend:ci ./backend
 
+      - name: Verify standalone Compose bundle and durable device data volumes
+        run: |
+          PYTHONPATH=backend python integration/standalone_bundle_smoke.py \
+            --plc-image anvil/plc-s7:ci --modbus-image anvil/modbus-tcp:ci \
+            --scada-image anvil/scada:ci
+
       - name: Verify backend confinement and private SQLite
         run: python integration/backend_security_smoke.py --image anvil/backend:ci
 
@@ -94,14 +109,32 @@ jobs:
       - name: Verify field valve flow balance in an isolated container
         run: python integration/field_valve_balance_smoke.py --image anvil/field:ci
 
+      - name: Verify shared pressure across Darcy field branches
+        run: python integration/field_parallel_darcy_smoke.py --image anvil/field:ci
+
+      - name: Verify pressure-balanced splitter feeds two receivers
+        run: python integration/field_parallel_recombined_smoke.py --image anvil/field:ci
+
+      - name: Verify Darcy losses and static pipe elevation in isolated field containers
+        run: python integration/field_darcy_pipe_smoke.py --image anvil/field:ci
+
       - name: Verify reproducible field sensor noise in isolated containers
         run: python integration/field_noise_seed_smoke.py --image anvil/field:ci
+
+      - name: Verify multi-PLC field frames share a process generation
+        run: python integration/field_multiplc_sync_smoke.py --image anvil/field:ci
+
+      - name: Measure sustained field-cycle load in an isolated container
+        run: python integration/field_cycle_load_smoke.py --image anvil/field:ci --duration-seconds 5 --sensor-count 3000 --cycle-ms 10
 
       - name: Verify SCADA durable history survives runtime recreation
         run: python integration/scada_history_buffer_smoke.py --image anvil/scada:ci
 
       - name: Generate container SBOMs and build provenance
         run: python integration/container_sbom.py --output-dir artifacts/container-supply-chain
+
+      - name: Verify container SBOMs and source provenance
+        run: python integration/container_sbom.py --verify --output-dir artifacts/container-supply-chain
 
       - name: Archive container SBOMs and build provenance
         uses: actions/upload-artifact@v7
@@ -137,6 +170,16 @@ jobs:
       - name: Exercise Modbus TCP protocol
         run: python integration/modbus_protocol_test.py
 
+      - name: Verify protocol audit queue ingestion across runtime and volume loss
+        run: |
+          ANVIL_MODBUS_IMAGE=anvil/modbus-tcp:ci \
+          python integration/protocol_audit_queue_smoke.py
+
+      - name: Verify S7 audit queue ingestion across runtime and volume loss
+        run: |
+          ANVIL_PLC_IMAGE=anvil/plc-s7:ci \
+          python integration/s7_protocol_audit_queue_smoke.py
+
       - name: Exercise isolated workstation egress allowlist
         run: |
           ANVIL_EGRESS_IMAGE=anvil/egress-proxy:ci \
@@ -166,6 +209,15 @@ jobs:
           ANVIL_SCADA_IMAGE=anvil/scada:ci \
           PYTHONPATH=backend python integration/scada_smoke.py
 
+      - name: Verify the complete PLC, HMI, SCADA and process acceptance path
+        run: |
+          ANVIL_PLC_IMAGE=anvil/plc-s7:ci \
+          ANVIL_MODBUS_IMAGE=anvil/modbus-tcp:ci \
+          ANVIL_SCADA_IMAGE=anvil/scada:ci \
+          ANVIL_HMI_IMAGE=anvil/scada:ci \
+          ANVIL_FIELD_IMAGE=anvil/field:ci \
+          PYTHONPATH=backend python integration/scada_control_smoke.py
+
       - name: Exercise isolated packet capture and PCAP export
         run: |
           DOCKER_HOST=tcp://127.0.0.1:12375 \
@@ -194,7 +246,7 @@ jobs:
       - name: Exercise the S7 protocol
         run: python integration/s7_smoke.py --port 1102 --minimum-delay-ms 140 --container-name anvil-ci-plc
 
-      - name: Exercise S7 peer links and communication loss
+      - name: Exercise S7 links, recovery, and browser UI
         run: |
           BOOTSTRAP_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
           TEST_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
@@ -252,6 +304,20 @@ jobs:
           ANVIL_TEST_EMAIL=ci-admin@example.test \
           ANVIL_TEST_PASSWORD="$TEST_PASSWORD" \
           node integration/evidence_bundle_ui.cjs
+          ANVIL_BASE_URL=http://127.0.0.1:8004 \
+          ANVIL_PLAYWRIGHT_PATH=/tmp/anvil-playwright/node_modules/playwright \
+          ANVIL_TEST_EMAIL=ci-admin@example.test \
+          ANVIL_TEST_PASSWORD="$TEST_PASSWORD" \
+          ANVIL_MAP_NODE_COUNT=100 \
+          ANVIL_MAP_RENDER_RUNS=5 \
+          ANVIL_MAP_RENDER_LIMIT_MS=5000 \
+          node integration/map_performance_ui.cjs
+
+      - name: Verify workspace views, HMI refresh and mobile layout
+        run: |
+          ANVIL_PLAYWRIGHT_PATH=/tmp/anvil-playwright/node_modules/playwright \
+          ANVIL_AXE_PATH=/tmp/anvil-playwright/node_modules/axe-core/axe.min.js \
+          python integration/workspace_ui_smoke.py
 
       - name: Show PLC logs on failure
         if: failure()

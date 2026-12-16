@@ -4,14 +4,50 @@ from __future__ import annotations
 
 import argparse
 import io
+import ipaddress
 import json
 from pathlib import Path
 import socket
 import tarfile
+import time
 
 import docker
 
 from platform_smoke import request
+
+
+def available_subnet(client) -> ipaddress.IPv4Network:
+    """Pick a private /24 that does not overlap any network in this Docker daemon."""
+    used = []
+    for network in client.networks.list():
+        for config in (network.attrs.get("IPAM", {}).get("Config") or []):
+            subnet = config.get("Subnet")
+            if subnet:
+                try:
+                    used.append(ipaddress.ip_network(subnet, strict=False))
+                except ValueError:
+                    continue
+
+    # Keep the regression network in RFC 1918 space, while avoiding Docker
+    # networks that are already present.
+    for third_octet in range(16, 32):
+        for fourth_octet in range(0, 256):
+            candidate = ipaddress.ip_network(f"172.{third_octet}.{fourth_octet}.0/24")
+            if not any(candidate.overlaps(existing) for existing in used):
+                return candidate
+    raise RuntimeError("No free 172.16.0.0/12 /24 is available for the Docker network smoke")
+
+
+def lifecycle_request(base_url: str, path: str, method: str, payload: dict | None = None) -> dict | None:
+    """Retry only transient lifecycle-lease conflicts from background reconciliation."""
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            return request(base_url, path, method, payload)
+        except RuntimeError as error:
+            if "Another lifecycle operation is active" not in str(error) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
 
 
 def deployment_snapshot(client, scenario_id: str) -> dict:
@@ -42,7 +78,12 @@ def deployment_snapshot(client, scenario_id: str) -> dict:
             "image_id": attrs["Image"],
             "hostname": config["Hostname"],
             "labels": config["Labels"],
-            "environment": sorted(config.get("Env") or []),
+            # Protocol audit acknowledgements are generated per container run;
+            # compare stable configuration without ephemeral credentials.
+            "environment": sorted(
+                item for item in (config.get("Env") or [])
+                if not item.startswith("ANVIL_PROTOCOL_AUDIT_ACK_TOKEN=")
+            ),
             "command": config.get("Cmd"),
             "entrypoint": config.get("Entrypoint"),
             "user": config.get("User"),
@@ -64,30 +105,45 @@ def deployment_snapshot(client, scenario_id: str) -> dict:
     return {"nodes": nodes, "networks": networks}
 
 
+def field_state_snapshot(base_url: str, scenario_path: str) -> list[dict]:
+    """Capture every configured field object's process state in stable order."""
+    values = request(base_url, f"{scenario_path}/field/values")
+    return sorted(values["objects"], key=lambda item: item["object_id"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8004")
     args = parser.parse_args()
     client = docker.from_env()
     scenario_id = None
+    subnet = available_subnet(client)
+    s7_ip, modbus_ip, hmi_ip, diagnostic_ip = (
+        str(subnet.network_address + offset) for offset in (10, 11, 12, 13)
+    )
     payload = {
-        "name": "Docker network regression", "network": {"subnet": "172.30.242.0/24"},
+        "name": "Docker network regression", "network": {"subnet": str(subnet)},
+        "field_objects": [
+            {"object_id": "tank", "type": "tank", "name": "Reproducibility tank",
+             "capacity_liters": 100, "initial_level_liters": 50,
+             "outlet_flow_lpm": 0, "leak_flow_lpm": 0, "demand_flow_lpm": 0},
+        ],
         "devices": [
-            {"node_id": "s7", "hostname": "control-plc", "device_type": "plc-s7", "name": "S7", "ip": "172.30.242.10",
+            {"node_id": "s7", "hostname": "control-plc", "device_type": "plc-s7", "name": "S7", "ip": s7_ip,
              "config": {"components": [{"type": "valve", "name": "valve", "initial_state": False},
                                          {"type": "analog_sensor", "name": "sensor"},
                                          {"type": "io_channel", "name": "marker", "area": "M", "direction": "output"},
                                          {"type": "io_channel", "name": "digital-input", "area": "I", "direction": "input"},
                                          {"type": "io_channel", "name": "digital-output", "area": "Q", "direction": "output"}]}},
-            {"node_id": "modbus", "device_type": "modbus-tcp", "name": "Modbus", "ip": "172.30.242.11",
+            {"node_id": "modbus", "device_type": "modbus-tcp", "name": "Modbus", "ip": modbus_ip,
              "config": {"unit_id": 7, "port": 1502, "points": [
                  {"type": "coil", "name": "coil", "initial_value": False},
                  {"type": "discrete_input", "name": "discrete", "initial_value": False},
                  {"type": "holding_register", "name": "holding", "initial_value": 12},
                  {"type": "input_register", "name": "input", "initial_value": 42}]}},
-            {"node_id": "hmi", "device_type": "hmi", "name": "HMI", "ip": "172.30.242.12",
+            {"node_id": "hmi", "device_type": "hmi", "name": "HMI", "ip": hmi_ip,
              "config": {"role": "hmi", "summary": "Console HMI", "target_node_ids": "s7,modbus"}},
-            {"node_id": "diagnostic", "device_type": "attacker-station", "name": "Diagnostic", "ip": "172.30.242.13",
+            {"node_id": "diagnostic", "device_type": "attacker-station", "name": "Diagnostic", "ip": diagnostic_ip,
              "config": {"role": "attacker", "summary": "Participant client in control zone",
                         "participant_access_enabled": True}},
         ],
@@ -95,18 +151,18 @@ def main() -> int:
     try:
         scenario_id = request(args.base_url, "/api/scenarios", "POST", payload)["id"]
         path = f"/api/scenarios/{scenario_id}"
-        assert request(args.base_url, f"{path}/deploy", "POST")["status"] == "running"
-        paused = request(args.base_url, f"{path}/pause", "POST")
+        assert lifecycle_request(args.base_url, f"{path}/deploy", "POST")["status"] == "running"
+        paused = lifecycle_request(args.base_url, f"{path}/pause", "POST")
         assert paused["status"] == "paused", paused
         assert all(item["status"] == "paused" for item in paused["containers"]), paused
-        resumed = request(args.base_url, f"{path}/resume", "POST")
+        resumed = lifecycle_request(args.base_url, f"{path}/resume", "POST")
         assert resumed["status"] == "running", resumed
-        node_paused = request(args.base_url, f"{path}/nodes/s7/lifecycle", "POST", {"action": "pause"})
+        node_paused = lifecycle_request(args.base_url, f"{path}/nodes/s7/lifecycle", "POST", {"action": "pause"})
         assert node_paused["status"] == "partial", node_paused
-        node_resumed = request(args.base_url, f"{path}/nodes/s7/lifecycle", "POST", {"action": "resume"})
+        node_resumed = lifecycle_request(args.base_url, f"{path}/nodes/s7/lifecycle", "POST", {"action": "resume"})
         assert node_resumed["status"] == "running", node_resumed
         containers = client.containers.list(filters={"label": f"anvil.scenario_id={scenario_id}"})
-        assert len(containers) == 4
+        assert len(containers) == 5
         by_node = {container.labels["anvil.node_id"]: container for container in containers}
         network = f"anvil-{scenario_id[:12]}"
         scenario_network = client.networks.get(network)
@@ -134,17 +190,23 @@ def main() -> int:
             assert expected_hostname in networks[network].get("Aliases", []), networks
         probe_result = by_node["diagnostic"].exec_run([
             "python", "-c",
-            "import snap7; c=snap7.client.Client(); c.connect('172.30.242.10',0,1); "
+            f"import snap7; c=snap7.client.Client(); c.connect({s7_ip!r},0,1); "
             "assert len(c.db_read(1,0,1)) == 1; c.disconnect()",
         ], stdout=True, stderr=True)
         assert probe_result.exit_code == 0, probe_result.output
         first_snapshot = deployment_snapshot(client, scenario_id)
-        assert set(first_snapshot["nodes"]) == {item["node_id"] for item in payload["devices"]}
+        assert set(first_snapshot["nodes"]) == {"__anvil_field__"} | {
+            item["node_id"] for item in payload["devices"]
+        }
+        first_field_state = field_state_snapshot(args.base_url, path)
+        tank_initial = next(item for item in first_field_state if item["object_id"] == "tank")
+        assert abs(tank_initial["volume_liters"] - 50) < 0.5, tank_initial
+        assert tank_initial["demand_lpm"] == 0 and tank_initial["leak_lpm"] == 0, tank_initial
         print("Docker isolation OK: participant station reaches S7 in its internal zone; no host bindings or extra capabilities")
 
         dns_check = client.containers.create(
             by_node["hmi"].image.id,
-            command=["python", "-c", "import socket; assert socket.gethostbyname('control-plc') == '172.30.242.10'; assert socket.gethostbyname('modbus') == '172.30.242.11'"],
+            command=["python", "-c", f"import socket; assert socket.gethostbyname('control-plc') == {s7_ip!r}; assert socket.gethostbyname('modbus') == {modbus_ip!r}"],
             network=network, healthcheck={"test": ["NONE"]},
             labels={"anvil.integration": "docker-network-smoke-dns"},
         )
@@ -231,8 +293,8 @@ def main() -> int:
         assert modbus_baseline.exit_code == 0, modbus_baseline.output
 
         for node, script, arguments in [
-            ("s7", "s7_smoke.py", ["--host", "172.30.242.10", "--port", "102"]),
-            ("modbus", "modbus_smoke.py", ["--ip", "172.30.242.11", "--port", "1502", "--unit-id", "7"]),
+            ("s7", "s7_smoke.py", ["--host", s7_ip, "--port", "102"]),
+            ("modbus", "modbus_smoke.py", ["--ip", modbus_ip, "--port", "1502", "--unit-id", "7"]),
         ]:
             probe = client.containers.create(
                 by_node[node].image.id, command=["python", "-c", "import time; time.sleep(120)"],
@@ -254,8 +316,18 @@ def main() -> int:
             finally:
                 probe.remove(force=True)
 
-        assert request(args.base_url, f"{path}/stop", "POST")["status"] == "stopped"
-        assert request(args.base_url, f"{path}/deploy", "POST")["status"] == "running"
+        request(args.base_url, f"{path}/field/tank/control", "POST", {"demand_flow_lpm": 12})
+        for _ in range(20):
+            tank_changed = next(item for item in request(args.base_url, f"{path}/field/values")["objects"]
+                                if item["object_id"] == "tank")
+            if tank_changed["volume_liters"] < 49.9 and tank_changed["demand_lpm"] == 12:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"Field process did not respond to tank demand: {tank_changed}")
+
+        assert lifecycle_request(args.base_url, f"{path}/stop", "POST")["status"] == "stopped"
+        assert lifecycle_request(args.base_url, f"{path}/deploy", "POST")["status"] == "running"
         second_snapshot = deployment_snapshot(client, scenario_id)
         if first_snapshot != second_snapshot:
             raise AssertionError("Docker deployment configuration changed between identical runs:\n"
@@ -281,14 +353,23 @@ def main() -> int:
             "assert coil is False and discrete is False and holding==12 and input_register==42, (coil,discrete,holding,input_register)",
         ], stdout=True, stderr=True)
         assert modbus_reset.exit_code == 0, f"Modbus address spaces were not restored: {modbus_reset.output!r}"
-        print("Reproducibility OK: Docker settings, all configured S7 process images, and all four Modbus spaces match after redeploy")
+        tank_reset = next(item for item in request(args.base_url, f"{path}/field/values")["objects"]
+                          if item["object_id"] == "tank")
+        assert abs(tank_reset["volume_liters"] - 50) < 0.5, tank_reset
+        assert tank_reset["demand_lpm"] == 0 and tank_reset["leak_lpm"] == 0, tank_reset
+        second_field_state = field_state_snapshot(args.base_url, path)
+        if first_field_state != second_field_state:
+            raise AssertionError("Configured field-object states changed between identical runs:\n"
+                                 + json.dumps({"first": first_field_state,
+                                               "second": second_field_state}, indent=2))
+        print("Reproducibility OK: Docker settings, S7 process images, four Modbus spaces, and every configured field-object state match after redeploy")
         return 0
     finally:
         if scenario_id:
             try:
-                request(args.base_url, f"/api/scenarios/{scenario_id}/stop", "POST")
+                lifecycle_request(args.base_url, f"/api/scenarios/{scenario_id}/stop", "POST")
             finally:
-                request(args.base_url, f"/api/scenarios/{scenario_id}", "DELETE")
+                lifecycle_request(args.base_url, f"/api/scenarios/{scenario_id}", "DELETE")
         client.close()
 
 

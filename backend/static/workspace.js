@@ -66,14 +66,10 @@ export function initWorkspace() {
   heading.querySelector(".eyebrow").remove();
   heading.querySelector("h2").remove();
   configPage.append(heading, inspector);
-  const telemetryPage = page("telemetry", "Observa tu escenario", "Valores, cambios y comunicaciones del laboratorio en ejecución.", '<button type="button" class="button button-secondary" data-workspace-view="editor">Volver al editor</button>');
+  const telemetryPage = page("telemetry", "Telemetría", "Estado y señales en tiempo real.", '<button type="button" class="button button-secondary" data-workspace-view="editor">Volver al editor</button>');
   telemetryPage.append(runtime);
   const hmiPage = page("hmi", "Operación HMI", "Vista de operador para consultar señales, actuar sobre salidas autorizadas y reconocer alarmas del SCADA asociado.", '<button type="button" class="button button-secondary" data-workspace-view="config" data-hmi-configure>Configurar HMI</button>');
-  hmiPage.insertAdjacentHTML("beforeend", `<section class="hmi-console" aria-labelledby="hmi-console-title"><header class="hmi-console-toolbar"><div><h2 id="hmi-console-title">Panel de operación</h2><p>La HMI lee únicamente los destinos configurados en el escenario. Las escrituras y alarmas usan las políticas de Anvil.</p></div><label>HMI<select data-hmi-console-device aria-label="Seleccionar HMI"></select></label><button type="button" class="button button-secondary" data-hmi-console-refresh>Actualizar</button></header><p class="hmi-console-status" data-hmi-console-status role="status" aria-live="polite">Selecciona o configura una HMI.</p><div data-hmi-console-values class="hmi-console-values" aria-live="off"></div></section>`);
-  const filter = document.createElement("label");
-  filter.className = "signal-filter";
-  filter.innerHTML = '<span>Dispositivo</span><select data-telemetry-device><option value="">Todos los dispositivos</option></select>';
-  runtime.querySelector("#value-status").after(filter);
+  hmiPage.insertAdjacentHTML("beforeend", `<section class="hmi-console" aria-labelledby="hmi-console-title"><header class="hmi-console-toolbar"><div><h2 id="hmi-console-title">Panel de operación</h2><p>Proceso, alarmas y señales de la HMI seleccionada.</p></div><div class="hmi-console-controls"><label>HMI<select data-hmi-console-device aria-label="Seleccionar HMI"></select></label><button type="button" class="button button-secondary" data-hmi-console-refresh>Actualizar</button></div></header><div class="hmi-console-statusline"><p class="hmi-console-status" data-hmi-console-status role="status" aria-live="polite">Selecciona o configura una HMI.</p><p class="hmi-console-freshness" data-hmi-read-time>Sin lecturas</p></div><div data-hmi-console-values class="hmi-console-values" aria-live="off"></div></section>`);
   const activityTab = document.createElement("button");
   activityTab.className = "runtime-tab";
   activityTab.type = "button";

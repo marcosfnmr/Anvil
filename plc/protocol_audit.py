@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +52,19 @@ class ProtocolAuditQueue:
                 SELECT 'queued_count', COUNT(*) FROM events;
             INSERT OR IGNORE INTO state(key, value)
                 SELECT 'queued_bytes', COALESCE(SUM(payload_bytes), 0) FROM events;
+            CREATE TABLE IF NOT EXISTS queue_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
         """)
+        self.connection.execute(
+            "INSERT OR IGNORE INTO queue_metadata(key, value) VALUES ('generation', ?)",
+            (uuid.uuid4().hex,),
+        )
         self.connection.commit()
+        self.queue_generation = str(self.connection.execute(
+            "SELECT value FROM queue_metadata WHERE key='generation'"
+        ).fetchone()[0])
         self.lock = threading.RLock()
         if self.path != ":memory:":
             try:
@@ -107,6 +119,7 @@ class ProtocolAuditQueue:
                 "cursor": int(rows[-1][0]) if rows else acked,
                 "dropped_events": self._state("dropped_events"),
                 "pending_count": self._state("queued_count"),
+                "queue_generation": self.queue_generation,
             }
 
     def acknowledge(self, cursor: int) -> dict[str, int]:

@@ -15,7 +15,8 @@ from models.audit import ScenarioAuditArchive, ScenarioFieldAuditState, Scenario
 from models.revision import ScenarioRevision, ScenarioRevisionDetail, ScenarioRevisionRead
 from models.auth import ScenarioMembership, TerminalSessionLease
 from models.exercise import ExerciseRun
-from models.scada import ScenarioScadaAlarmPending, ScenarioScadaAlarmState, ScenarioScadaSample
+from models.scada import (ScenarioScadaAlarmPending, ScenarioScadaAlarmState,
+                          ScenarioScadaHistoryStatus, ScenarioScadaSample)
 from services.audit import record_audit_event
 
 
@@ -46,6 +47,7 @@ class ScenarioService:
             process_connections_json=json.dumps([item.model_dump(mode="json") for item in payload.process_connections]),
             network_routes_json=json.dumps([item.model_dump(mode="json") for item in payload.network_routes]),
             network_connections_json=json.dumps([item.model_dump(mode="json") for item in payload.network_connections]),
+            field_runtime_json=json.dumps(payload.field_runtime.model_dump(mode="json")),
             owner_user_id=owner_user_id,
         )
         self.session.add(record)
@@ -157,6 +159,7 @@ class ScenarioService:
             "process_connections": [item.model_dump(mode="json") for item in model.process_connections],
             "network_routes": [item.model_dump(mode="json") for item in model.network_routes],
             "network_connections": [item.model_dump(mode="json") for item in model.network_connections],
+            "field_runtime": model.field_runtime.model_dump(mode="json"),
         })
         return self.create(payload, owner_user_id=owner_user_id)
 
@@ -205,6 +208,8 @@ class ScenarioService:
             payload.network_routes = existing.network_routes
         if "network_connections" not in payload.model_fields_set:
             payload.network_connections = existing.network_connections
+        if "field_runtime" not in payload.model_fields_set:
+            payload.field_runtime = existing.field_runtime
         payload = ScenarioUpdate.model_validate(payload.model_dump(mode="json"))
         runtime_devices = self._build_runtime_devices(payload)
         record.name = payload.name
@@ -219,6 +224,7 @@ class ScenarioService:
         record.process_connections_json = json.dumps([item.model_dump(mode="json") for item in payload.process_connections])
         record.network_routes_json = json.dumps([item.model_dump(mode="json") for item in payload.network_routes])
         record.network_connections_json = json.dumps([item.model_dump(mode="json") for item in payload.network_connections])
+        record.field_runtime_json = json.dumps(payload.field_runtime.model_dump(mode="json"))
         self.session.exec(
             delete(ScenarioNodeRuntimeState).where(ScenarioNodeRuntimeState.scenario_id == scenario_id)
         )
@@ -274,6 +280,7 @@ class ScenarioService:
         self.session.exec(delete(ScenarioMembership).where(ScenarioMembership.scenario_id == scenario_id))
         self.session.exec(delete(TerminalSessionLease).where(TerminalSessionLease.scenario_id == scenario_id))
         self.session.exec(delete(ScenarioScadaSample).where(ScenarioScadaSample.scenario_id == scenario_id))
+        self.session.exec(delete(ScenarioScadaHistoryStatus).where(ScenarioScadaHistoryStatus.scenario_id == scenario_id))
         self.session.exec(delete(ScenarioScadaAlarmState).where(ScenarioScadaAlarmState.scenario_id == scenario_id))
         self.session.exec(delete(ScenarioScadaAlarmPending).where(ScenarioScadaAlarmPending.scenario_id == scenario_id))
         self.session.delete(record)
@@ -304,6 +311,7 @@ class ScenarioService:
             "process_connections": [item.model_dump(mode="json") for item in payload.process_connections],
             "network_routes": [item.model_dump(mode="json") for item in payload.network_routes],
             "network_connections": [item.model_dump(mode="json") for item in payload.network_connections],
+            "field_runtime": payload.field_runtime.model_dump(mode="json"),
         }
 
     def _append_revision(self, scenario_id: str, snapshot: dict) -> None:

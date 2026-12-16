@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -33,7 +34,7 @@ from models.template import (
     SharedScenarioTemplateRevision,
 )  # noqa: E402
 from models.db import create_db_and_tables, get_session  # noqa: E402
-from routes.scenarios import get_docker_manager  # noqa: E402
+from routes.scenarios import _close_terminal_exec, get_docker_manager  # noqa: E402
 from dependencies import get_optional_docker_manager  # noqa: E402
 from middleware.auth import _allowed, _participant_write  # noqa: E402
 from routes.auth import _clear_login_attempts, _limit_login, _rate_limit_key  # noqa: E402
@@ -107,6 +108,30 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return context, client
 
+    def test_terminal_cleanup_does_not_wait_for_the_default_async_executor(self) -> None:
+        blocker = threading.Event()
+        closed = threading.Event()
+
+        class TerminalManager:
+            def close_participant_terminal(self, exec_id):
+                self.assert_exec_id = exec_id
+                closed.set()
+
+        async def exercise_cleanup() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            occupied = loop.run_in_executor(None, blocker.wait, 5)
+            await asyncio.sleep(0.02)
+            await asyncio.wait_for(_close_terminal_exec(TerminalManager(), "exec-test"), timeout=1)
+            blocker.set()
+            await occupied
+
+        try:
+            asyncio.run(exercise_cleanup())
+        finally:
+            blocker.set()
+        self.assertTrue(closed.is_set())
+
     def test_bootstrap_login_logout_and_password_storage(self) -> None:
         unauthorized = self.client.get("/api/scenarios")
         self.assertEqual(unauthorized.status_code, 401)
@@ -167,6 +192,48 @@ class AuthenticationTests(unittest.TestCase):
         with Session(self.engine) as session:
             self.assertIsNone(session.exec(select(PlatformUser.id)).first())
             self.assertEqual(session.exec(select(PlatformAuditEvent.id)).all(), [])
+
+    def test_last_active_admin_cannot_be_demoted_or_disabled(self) -> None:
+        admin = self.bootstrap()
+        demote = self.client.patch(f"/api/users/{admin['id']}", json={
+            "role": "designer", "active": True,
+        })
+        disable = self.client.patch(f"/api/users/{admin['id']}", json={
+            "role": "admin", "active": False,
+        })
+        self.assertEqual(demote.status_code, 409, demote.text)
+        self.assertEqual(disable.status_code, 409, disable.text)
+        self.assertEqual(self.client.get("/api/auth/me").json()["role"], "admin")
+
+    def test_concurrent_admin_demotions_preserve_one_active_admin(self) -> None:
+        first_admin = self.bootstrap()
+        second_admin = self.create_user("second-admin@example.test", "admin")
+        first_context, first_client = self.login("admin@example.test", "admin-password-strong-1")
+        second_context, second_client = self.login("second-admin@example.test", "user-password-strong-1")
+        barrier = threading.Barrier(2)
+
+        def demote(client: TestClient, user_id: str):
+            barrier.wait(timeout=5)
+            return client.patch(f"/api/users/{user_id}", json={
+                "role": "designer", "active": True,
+            })
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                responses = list(workers.map(
+                    lambda item: demote(*item),
+                    [(first_client, first_admin["id"]), (second_client, second_admin["id"])],
+                ))
+            self.assertEqual(sorted(response.status_code for response in responses), [200, 409],
+                             [response.text for response in responses])
+            with Session(self.engine) as session:
+                admins = session.exec(select(PlatformUser).where(
+                    PlatformUser.role == "admin", PlatformUser.active == True,  # noqa: E712
+                )).all()
+                self.assertEqual(len(admins), 1)
+        finally:
+            first_context.__exit__(None, None, None)
+            second_context.__exit__(None, None, None)
 
     def test_admin_password_reset_revokes_sessions_and_rejects_short_passwords(self) -> None:
         self.bootstrap()
@@ -708,6 +775,60 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(manager.assert_exec_id, "engineering-exec")
         designer_context.__exit__(None, None, None)
 
+    def test_failed_participant_terminal_open_is_audited_and_releases_station_lease(self) -> None:
+        from services.docker_manager import DockerManagerError
+        from services.terminal_leases import acquire_terminal_lease, release_terminal_lease
+
+        self.bootstrap()
+        created = self.client.post("/api/scenarios", json={
+            "name": "Terminal open failure",
+            "network": {"subnet": "172.31.29.0/24"},
+            "devices": [{"node_id": "attacker", "device_type": "attacker-station", "name": "Station",
+                         "ip": "172.31.29.10", "config": {"role": "attacker", "summary": "test",
+                                                               "participant_access_enabled": True}}],
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        scenario_id = created.json()["id"]
+        user = self.create_user("terminal-failure@example.test", "participant")
+        membership = self.client.post(f"/api/scenarios/{scenario_id}/members", json={
+            "email": user["email"], "role": "participant",
+        })
+        self.assertEqual(membership.status_code, 201, membership.text)
+        context, client = self.login(user["email"], "user-password-strong-1")
+
+        class FailingTerminalManager:
+            def open_participant_terminal(self, sid, node_id):
+                raise DockerManagerError("daemon detail may contain a registry token")
+
+        self.app.dependency_overrides[get_docker_manager] = lambda: FailingTerminalManager()
+        with self.assertRaises(WebSocketDisconnect) as disconnected:
+            with client.websocket_connect(
+                f"/api/scenarios/{scenario_id}/participants/attacker/terminal",
+                headers={"Origin": "http://testserver"},
+            ):
+                self.fail("A terminal whose Docker exec failed should not stay connected")
+        self.assertEqual(disconnected.exception.code, 1011)
+
+        with Session(self.engine) as session:
+            events = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+            )).all()
+            failure = next(event for event in events
+                           if event.event_type == "participant.terminal_open_failed")
+            details = json.loads(failure.details_json)
+        self.assertEqual(details["node_id"], "attacker")
+        self.assertEqual(details["role"], "participant")
+        self.assertEqual(details["user_id"], user["id"])
+        self.assertEqual(details["failure_kind"], "docker_manager_error")
+        self.assertNotIn("registry token", failure.details_json)
+        self.assertNotIn("participant.terminal_opened", {event.event_type for event in events})
+        acquired, rejection = acquire_terminal_lease(
+            self.engine, scenario_id, "attacker", "retry-worker", now=time.time(),
+        )
+        self.assertEqual((acquired, rejection), (True, None))
+        release_terminal_lease(self.engine, scenario_id, "attacker", "retry-worker")
+        context.__exit__(None, None, None)
+
     def test_scenario_member_management_role_and_removal(self) -> None:
         self.bootstrap()
         created = self.client.post("/api/scenarios", json={
@@ -820,6 +941,15 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(preset["schema_version"], 1)
         self.assertEqual(preset["revision"], 1)
         self.assertEqual(preset["config"]["type"], "valve")
+        modbus_input = publisher.post("/api/components/templates", json={
+            "title": "Entrada discreta", "description": "Estado BOOL de solo lectura.",
+            "device_type": "modbus-tcp", "component_type": "discrete_input",
+            "config": {"type": "discrete_input", "name": "interlock_ok",
+                       "address": None, "initial_value": True},
+        })
+        self.assertEqual(modbus_input.status_code, 201, modbus_input.text)
+        self.assertEqual(modbus_input.json()["component_type"], "discrete_input")
+        self.assertTrue(modbus_input.json()["config"]["initial_value"])
         invalid = publisher.post("/api/components/templates", json={
             "title": "Tipo incorrecto", "description": "La configuración no coincide con el componente.",
             "device_type": "plc-s7", "component_type": "valve",
@@ -896,6 +1026,9 @@ class AuthenticationTests(unittest.TestCase):
 
     def test_role_route_policy_defaults_to_deny_for_unlisted_scenario_operations(self) -> None:
         base = "/api/scenarios/123e4567-e89b-12d3-a456-426614174000"
+        for role in ("instructor", "designer", "participant"):
+            self.assertTrue(_allowed(role, "GET", "/api/scenarios/protocols"))
+        self.assertFalse(_allowed("participant", "POST", "/api/scenarios/protocols"))
         self.assertTrue(_allowed("instructor", "POST", "/api/scenarios/123e4567-e89b-12d3-a456-426614174000/deploy"))
         self.assertTrue(_allowed("instructor", "POST", "/api/scenarios/123e4567-e89b-12d3-a456-426614174000/restart"))
         self.assertTrue(_allowed("instructor", "POST", "/api/scenarios/123e4567-e89b-12d3-a456-426614174000/pause"))
@@ -938,8 +1071,10 @@ class AuthenticationTests(unittest.TestCase):
         self.assertFalse(_allowed("designer", "POST", "/api/scenarios/123e4567-e89b-12d3-a456-426614174000/deploy"))
         self.assertTrue(_allowed("designer", "GET", f"{base}/network-routes"))
         self.assertTrue(_allowed("designer", "GET", f"{base}/devices/plc-1/profile"))
+        self.assertTrue(_allowed("designer", "GET", f"{base}/devices/plc-1/profile.csv"))
         self.assertTrue(_allowed("instructor", "POST", f"{base}/devices/import"))
         self.assertFalse(_allowed("participant", "GET", f"{base}/devices/plc-1/profile"))
+        self.assertFalse(_allowed("participant", "GET", f"{base}/devices/plc-1/profile.csv"))
         self.assertFalse(_allowed("participant", "POST", f"{base}/devices/import"))
         self.assertTrue(_allowed("designer", "GET", f"{base}/services"))
         self.assertTrue(_allowed("instructor", "GET", f"{base}/services"))

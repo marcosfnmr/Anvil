@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import tempfile
 import time
 import unittest
 import json
@@ -18,14 +19,16 @@ sys.path.insert(0, str(BACKEND_DIR))
 from devices import DEVICE_REGISTRY  # noqa: E402
 from models.scenario import ScenarioCreate  # noqa: E402
 from models.scada import (ScadaConfigInput, ScenarioScadaAlarmPending, ScenarioScadaAlarmState,
-                          ScenarioScadaSample)  # noqa: E402
+                          ScenarioScadaHistoryStatus, ScenarioScadaSample)  # noqa: E402
 from models.audit import ScenarioAuditEvent  # noqa: E402
 from services.scada_historian import (  # noqa: E402
     collect_scada_history_once,
     merge_persisted_scada_alarms,
     persist_scada_alarm_acknowledgement,
     persist_scada_alarms,
+    persist_scada_history_status,
     read_scada_alarm_pending,
+    read_scada_history_status,
     persist_scada_samples,
     read_scada_aggregates,
     read_scada_samples,
@@ -33,14 +36,16 @@ from services.scada_historian import (  # noqa: E402
 from services.scada_operations import scada_operation  # noqa: E402
 from services.scenario_service import ScenarioService  # noqa: E402
 from models.db import get_session  # noqa: E402
+from routes.plc_operations import read_scada_history  # noqa: E402
 from dependencies import get_optional_docker_manager  # noqa: E402
 from routes.scenarios import get_docker_manager  # noqa: E402
 from main import create_app  # noqa: E402
 from plc.scada_server import Collector  # noqa: E402
+from plc.scada_history import DurableHistory  # noqa: E402
 
 
 def sample_scenario(*, scada_zone: str = "default", plc_zone: str = "default",
-                    history_capacity: int = 600) -> ScenarioCreate:
+                    history_capacity: int = 600, history_retention_days: int = 0) -> ScenarioCreate:
     return ScenarioCreate.model_validate({
         "name": "SCADA test", "network": {"subnet": "172.30.10.0/24", "zones": ([
             {"zone_id": "ops", "name": "Operations", "purdue_level": "L2", "subnet": "172.30.20.0/24"},
@@ -49,7 +54,8 @@ def sample_scenario(*, scada_zone: str = "default", plc_zone: str = "default",
         "devices": [
             {"node_id": "scada", "device_type": "scada", "name": "SCADA", "ip": "172.30.20.10" if scada_zone == "ops" else "172.30.10.10", "zone_id": scada_zone,
              "config": {"target_node_ids": "plc", "poll_interval_ms": 250,
-                        "history_capacity": history_capacity, "alarms": []}},
+                        "history_capacity": history_capacity,
+                        "history_retention_days": history_retention_days, "alarms": []}},
             {"node_id": "plc", "device_type": "plc-s7", "name": "PLC", "ip": "172.30.21.10" if plc_zone == "control" else "172.30.10.11", "zone_id": plc_zone,
              "config": {"components": [{"type": "analog_sensor", "name": "Level"}]}},
         ],
@@ -119,6 +125,202 @@ class ScadaTests(unittest.TestCase):
             self.assertEqual({item["address"] for item in history[0]["values"]}, {"DB1.DBD0", "DB1.DBX4.0"})
             level = next(item for item in history[0]["values"] if item["address"] == "DB1.DBD0")
             self.assertEqual(level["value"], 12.5)
+        engine.dispose()
+
+    def test_history_retention_prunes_only_expired_samples_for_selected_scada(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        old = {"timestamp": "2026-10-01T00:00:00+00:00", "values": [
+            {"node_id": "plc", "address": "DB1.DBD0", "value": 1.0, "quality": "good"},
+        ]}
+        recent = {"timestamp": "2026-10-18T00:00:00+00:00", "values": [
+            {"node_id": "plc", "address": "DB1.DBD0", "value": 2.0, "quality": "good"},
+        ]}
+        with Session(engine) as session:
+            persist_scada_samples(session, "scenario", "scada-a", [old])
+            persist_scada_samples(session, "scenario", "scada-b", [old])
+            persist_scada_samples(session, "scenario", "scada-a", [recent])
+            self.assertEqual(persist_scada_samples(
+                session, "scenario", "scada-a", [], retention_days=7,
+                now=datetime.fromisoformat("2026-10-19T00:00:00+00:00"),
+            ), 0)
+            remaining = session.exec(select(ScenarioScadaSample).order_by(ScenarioScadaSample.scada_node_id)).all()
+            self.assertEqual([(row.scada_node_id, row.sampled_at) for row in remaining], [
+                ("scada-a", "2026-10-18T00:00:00+00:00"),
+                ("scada-b", "2026-10-01T00:00:00+00:00"),
+            ])
+        engine.dispose()
+
+    def test_scada_history_drop_counter_persists_totals_and_audits_increments_and_resets(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            scenario = ScenarioService(session).create(sample_scenario())
+            scenario_id = str(scenario.id)
+            self.assertEqual(persist_scada_history_status(session, scenario_id, "scada", 0), {
+                "dropped_samples": 0, "runtime_dropped_samples": 0, "counter_resets": 0,
+            })
+            persist_scada_history_status(session, scenario_id, "scada", 4)
+            persist_scada_history_status(session, scenario_id, "scada", 4)
+            persist_scada_history_status(session, scenario_id, "scada", 1)
+            status = persist_scada_history_status(session, scenario_id, "scada", 3)
+            self.assertEqual(status, {
+                "dropped_samples": 6, "runtime_dropped_samples": 3, "counter_resets": 1,
+            })
+            events = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+                ScenarioAuditEvent.event_type.like("scada.history_%"),
+            ).order_by(ScenarioAuditEvent.id)).all()
+            self.assertEqual([event.event_type for event in events], [
+                "scada.history_samples_dropped", "scada.history_drop_counter_reset",
+                "scada.history_samples_dropped",
+            ])
+            details = [json.loads(event.details_json) for event in events]
+            self.assertEqual([item.get("newly_dropped_samples") for item in (details[0], details[2])], [4, 2])
+            stored = session.exec(select(ScenarioScadaHistoryStatus)).one()
+            self.assertEqual(stored.total_dropped_samples, 6)
+        engine.dispose()
+
+    def test_history_drop_accounting_survives_runtime_store_recreation(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            scenario = ScenarioService(session).create(sample_scenario())
+            scenario_id = str(scenario.id)
+
+        with tempfile.TemporaryDirectory(prefix="anvil-scada-counter-") as temporary:
+            history_path = Path(temporary) / "history.sqlite3"
+            first_runtime = DurableHistory(str(history_path), capacity=1)
+            for index in range(3):
+                first_runtime.append({"timestamp": f"first-runtime-{index}", "values": []})
+            self.assertEqual(first_runtime.stats()["dropped_samples"], 2)
+            with Session(engine) as session:
+                first = persist_scada_history_status(
+                    session, scenario_id, "scada", first_runtime.stats()["dropped_samples"],
+                )
+            self.assertEqual(first["dropped_samples"], 2)
+            first_runtime.close()
+
+            # A normal container recreation retains the volume and runtime counter.
+            recreated_runtime = DurableHistory(str(history_path), capacity=1)
+            self.assertEqual(recreated_runtime.stats()["dropped_samples"], 2)
+            with Session(engine) as session:
+                preserved = persist_scada_history_status(
+                    session, scenario_id, "scada", recreated_runtime.stats()["dropped_samples"],
+                )
+            self.assertEqual(preserved, {
+                "dropped_samples": 2, "runtime_dropped_samples": 2, "counter_resets": 0,
+            })
+            recreated_runtime.close()
+
+            # If the runtime volume is lost and rebuilt, retain the backend's
+            # observed total and audit the reset before counting new losses.
+            history_path.unlink()
+            fresh_runtime = DurableHistory(str(history_path), capacity=1)
+            with Session(engine) as session:
+                reset = persist_scada_history_status(
+                    session, scenario_id, "scada", fresh_runtime.stats()["dropped_samples"],
+                )
+            self.assertEqual(reset, {
+                "dropped_samples": 2, "runtime_dropped_samples": 0, "counter_resets": 1,
+            })
+            fresh_runtime.append({"timestamp": "fresh-0", "values": []})
+            fresh_runtime.append({"timestamp": "fresh-1", "values": []})
+            with Session(engine) as session:
+                after_new_loss = persist_scada_history_status(
+                    session, scenario_id, "scada", fresh_runtime.stats()["dropped_samples"],
+                )
+            self.assertEqual(after_new_loss, {
+                "dropped_samples": 3, "runtime_dropped_samples": 1, "counter_resets": 1,
+            })
+            fresh_runtime.close()
+
+        with Session(engine) as session:
+            events = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+                ScenarioAuditEvent.event_type.like("scada.history_%"),
+            ).order_by(ScenarioAuditEvent.id)).all()
+            self.assertEqual([event.event_type for event in events], [
+                "scada.history_samples_dropped", "scada.history_drop_counter_reset",
+                "scada.history_samples_dropped",
+            ])
+        engine.dispose()
+
+    def test_stopped_scada_history_endpoint_keeps_drop_counter_visible(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            scenario = ScenarioService(session).create(sample_scenario())
+            scenario_id = str(scenario.id)
+            persist_scada_history_status(session, scenario_id, "scada", 5)
+            result = read_scada_history(scenario.id, "scada", session, None, limit=100)
+            self.assertFalse(result["live"])
+            self.assertEqual(result["dropped_samples"], 5)
+            self.assertEqual(result["runtime_dropped_samples"], 5)
+            self.assertEqual(result["counter_resets"], 0)
+        engine.dispose()
+
+    def test_history_retention_configuration_is_bounded_and_defaults_off(self) -> None:
+        valid = ScadaConfigInput.model_validate({"target_node_ids": "plc"})
+        self.assertEqual(valid.history_retention_days, 0)
+        for value in (-1, 3651, True, 1.5, "7"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ScadaConfigInput.model_validate({"target_node_ids": "plc", "history_retention_days": value})
+
+    def test_historian_applies_configured_retention_when_runtime_returns_no_samples(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            scenario = ScenarioService(session).create(sample_scenario(history_retention_days=7))
+            scenario_id = str(scenario.id)
+            ScenarioService(session).set_status(scenario_id, "running")
+            expired_at = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+            for scada_node_id in ("scada", "other-scada"):
+                session.add(ScenarioScadaSample(
+                    scenario_id=scenario_id, scada_node_id=scada_node_id, sampled_at=expired_at,
+                    target_node_id="plc", address="DB1.DBD0", value_json="1.0", quality="good",
+                ))
+            session.commit()
+
+        def operation(_manager, _scenario, _node, path, _payload=None):
+            return {"samples": []} if path == "history/pending" else {"alarms": [], "ready": True}
+
+        with patch("services.scada_historian.scada_operation", side_effect=operation):
+            self.assertEqual(collect_scada_history_once(engine, Mock()), 0)
+        with Session(engine) as session:
+            rows = session.exec(select(ScenarioScadaSample)).all()
+            self.assertEqual([(row.scada_node_id, row.sampled_at) for row in rows], [
+                ("other-scada", expired_at),
+            ])
+        engine.dispose()
+
+    def test_historian_enforces_retention_for_stopped_scenario_without_docker(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            scenario = ScenarioService(session).create(sample_scenario(history_retention_days=7))
+            scenario_id = str(scenario.id)
+            expired_at = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+            session.add_all([
+                ScenarioScadaSample(
+                    scenario_id=scenario_id, scada_node_id="scada", sampled_at=expired_at,
+                    target_node_id="plc", address="DB1.DBD0", value_json="1.0", quality="good",
+                ),
+                ScenarioScadaSample(
+                    scenario_id=scenario_id, scada_node_id="other-scada", sampled_at=expired_at,
+                    target_node_id="plc", address="DB1.DBD0", value_json="2.0", quality="good",
+                ),
+            ])
+            session.commit()
+
+        with patch("services.scada_historian.DockerManager") as docker_manager:
+            self.assertEqual(collect_scada_history_once(engine), 0)
+            docker_manager.assert_not_called()
+        with Session(engine) as session:
+            rows = session.exec(select(ScenarioScadaSample)).all()
+            self.assertEqual([(row.scada_node_id, row.sampled_at) for row in rows], [
+                ("other-scada", expired_at),
+            ])
         engine.dispose()
 
     def test_aggregated_history_groups_numeric_and_bool_values_and_excludes_bad_quality(self) -> None:
@@ -191,7 +393,7 @@ class ScadaTests(unittest.TestCase):
         def operation(_manager, _scenario, _node, path, _payload=None):
             nonlocal ack_calls
             if path == "history/pending":
-                return {"samples": [item], "cursor": 7, "dropped_samples": 0}
+                return {"samples": [item], "cursor": 7, "dropped_samples": 2}
             if path == "history/acknowledge":
                 with Session(engine) as session:
                     rows = session.exec(select(ScenarioScadaSample).where(
@@ -214,6 +416,68 @@ class ScadaTests(unittest.TestCase):
                 ScenarioScadaSample.scenario_id == scenario_id)).all()
         self.assertEqual(len(rows), 1, "retry after a lost ack must deduplicate the persisted sample")
         self.assertEqual(ack_calls, 2)
+        with Session(engine) as session:
+            self.assertEqual(read_scada_history_status(session, scenario_id, "scada")["dropped_samples"], 2)
+            self.assertEqual(len(session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+                ScenarioAuditEvent.event_type == "scada.history_samples_dropped",
+            )).all()), 1, "re-reading a batch must not duplicate the loss event")
+        engine.dispose()
+
+    def test_historian_does_not_acknowledge_a_batch_with_invalid_samples(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as session:
+            scenario = ScenarioService(session).create(sample_scenario())
+            scenario_id = str(scenario.id)
+            ScenarioService(session).set_status(scenario_id, "running")
+        invalid = {"timestamp": "not-a-timestamp", "values": [
+            {"node_id": "plc", "address": "DB1.DBD0", "value": 9.0, "quality": "good"},
+        ]}
+        valid = {"timestamp": "2026-10-09T12:00:01+00:00", "values": [
+            {"node_id": "plc", "address": "DB1.DBD0", "value": 10.0, "quality": "good"},
+        ]}
+        runtime_history = DurableHistory(":memory:", capacity=1, max_bytes=16_777_216)
+        runtime_history.append(invalid)
+        acknowledged: list[int] = []
+
+        def operation(_manager, _scenario, _node, path, payload=None):
+            if path == "history/pending":
+                return runtime_history.pending(10_000)
+            if path == "history/acknowledge":
+                acknowledged.append(payload["cursor"])
+                return runtime_history.acknowledge(payload["cursor"])
+            return {"alarms": [], "ready": True}
+
+        with patch("services.scada_historian.scada_operation", side_effect=operation):
+            self.assertEqual(collect_scada_history_once(engine, Mock()), 0)
+            self.assertEqual(acknowledged, [], "invalid sample must remain pending in the SCADA queue")
+            self.assertEqual(runtime_history.pending(10_000)["pending_count"], 1)
+            self.assertEqual(collect_scada_history_once(engine, Mock()), 0)
+            self.assertEqual(acknowledged, [], "repeated rejection must not advance the cursor")
+            with Session(engine) as session:
+                self.assertEqual(read_scada_samples(session, scenario_id, "scada", 10), [])
+
+            # The bounded runtime queue drops its oldest item with an explicit
+            # loss counter, allowing subsequent valid samples to make progress.
+            runtime_history.append(valid)
+            self.assertEqual(collect_scada_history_once(engine, Mock()), 1)
+
+        self.assertEqual(acknowledged, [2])
+        self.assertEqual(runtime_history.pending(10_000)["pending_count"], 0)
+        with Session(engine) as session:
+            history = read_scada_samples(session, scenario_id, "scada", 10)
+            self.assertEqual(history[0]["values"][0]["value"], 10.0)
+            self.assertEqual(read_scada_history_status(session, scenario_id, "scada")["dropped_samples"], 1)
+            transitions = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+                ScenarioAuditEvent.event_type.like("protocol.read_%"),
+            ).order_by(ScenarioAuditEvent.id)).all()
+            self.assertEqual([event.event_type for event in transitions], [
+                "protocol.read_failed", "protocol.read_good",
+            ], "repeated invalid batches must deduplicate failure audit and record recovery")
+            self.assertTrue(all("value" not in json.loads(event.details_json) for event in transitions))
+        runtime_history.close()
         engine.dispose()
 
     def test_historian_audits_protocol_quality_transitions_without_poll_duplicates(self) -> None:
@@ -413,6 +677,7 @@ class ScadaTests(unittest.TestCase):
             "node_id": "plc", "address": "DB1.DBD10", "name": "Nivel", "data_type": "REAL", "value": 120.0, "quality": "good",
         }], "alarms": [
             {"target_node_id": "plc", "address": "DB1.DBD0", "active": True, "acknowledged": False}], "errors": {}}
+        snapshot["dropped_samples"] = 2
         container = Mock()
         container.labels = {"anvil.node_id": "scada"}
         persisted_sample = {"timestamp": "2026-10-06T12:00:01+00:00", "values": [
@@ -424,7 +689,7 @@ class ScadaTests(unittest.TestCase):
                                           Mock(exit_code=0, output=json.dumps({"samples": [persisted_sample]}).encode()),
                                           Mock(exit_code=0, output=b'{"acknowledged": true}')]
         manager = Mock()
-        manager.deploy.side_effect = lambda scenario_id, *_: {"scenario_id": scenario_id, "status": "running", "containers": []}
+        manager.deploy.side_effect = lambda scenario_id, *_, **__: {"scenario_id": scenario_id, "status": "running", "containers": []}
         manager.client.containers.list.return_value = [container]
         app = create_app(initialize_database=False)
 
@@ -461,8 +726,15 @@ class ScadaTests(unittest.TestCase):
                     address="DB1.DBD0", condition_since="2026-10-06T11:59:59+00:00",
                 ))
                 session.commit()
-            read = client.get(f"/api/scenarios/{scenario_id}/scada/scada/snapshot")
+            with patch("routes.plc_operations.read_field_process_quality",
+                       return_value={"DB1.DBD0": "fault"}):
+                read = client.get(f"/api/scenarios/{scenario_id}/scada/scada/snapshot")
             self.assertEqual(read.status_code, 200, read.text)
+            self.assertEqual(read.json()["dropped_samples"], 2)
+            scada_alarm = next(item for item in read.json()["alarms"] if item["address"] == "DB1.DBD0")
+            self.assertEqual(scada_alarm["quality"], "fault")
+            self.assertTrue(scada_alarm["stale"])
+            self.assertIsNone(scada_alarm["value"])
             self.assertTrue(any(call.args[0][3] == "alarms/restore" for call in container.exec_run.call_args_list))
             self.assertEqual(read.json()["values"][0]["access"], "read_write")
             out_of_range = next(item for item in read.json()["values"] if item.get("name", item.get("component_name")) == "Nivel")
@@ -472,6 +744,7 @@ class ScadaTests(unittest.TestCase):
             history = client.get(f"/api/scenarios/{scenario_id}/scada/scada/history")
             self.assertEqual(history.status_code, 200, history.text)
             self.assertTrue(history.json()["live"])
+            self.assertEqual(history.json()["dropped_samples"], 2)
             self.assertEqual(history.json()["samples"][0]["values"][0]["value"], 12.5)
             aggregate = client.get(
                 f"/api/scenarios/{scenario_id}/scada/scada/history/aggregate",

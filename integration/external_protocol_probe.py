@@ -1,4 +1,4 @@
-"""Verify host-local S7 and Modbus TCP clients through explicit loopback binds."""
+"""Verify explicit host bindings for S7 and Modbus TCP clients."""
 
 from __future__ import annotations
 
@@ -21,10 +21,11 @@ PROTOCOL_PROBE = r'''import json,sys
 import socket,struct
 from pymodbus.client import ModbusTcpClient
 from snap7.client import Client as Snap7Client
-plc_port,modbus_port=map(int,sys.argv[1:3])
+from snap7.type import Area
+plc_port,modbus_port=map(int,sys.argv[1:3]); host=sys.argv[3]; cpu_profile=sys.argv[4]
 cr=bytes([17,0xe0,0,0,0,1,0,0xc1,2,1,0,0xc2,2,1,1,0xc0,1,0x0a])
 packet=b"\x03\x00"+struct.pack(">H",len(cr)+4)+cr
-with socket.create_connection(("127.0.0.1",plc_port),timeout=3) as raw:
+with socket.create_connection((host,plc_port),timeout=3) as raw:
  raw.sendall(packet); header=raw.recv(4)
  if len(header)!=4: raise AssertionError(f"short TPKT response: {header!r}")
  size=struct.unpack(">H",header[2:])[0]; body=b""
@@ -32,14 +33,46 @@ with socket.create_connection(("127.0.0.1",plc_port),timeout=3) as raw:
  if not body or body[1]!=0xd0: raise AssertionError(f"COTP connection failed: {body.hex()}")
 s7=Snap7Client()
 try:
- s7.connect("127.0.0.1",0,1,tcp_port=plc_port)
+ s7.connect(host,0,1,tcp_port=plc_port)
  if not s7.get_connected(): raise AssertionError("Snap7 did not connect")
+ cpu_info=s7.get_cpu_info()
+ cpu_state=s7.get_cpu_state()
+ order_code=s7.get_order_code()
+ cp_info=s7.get_cp_info()
+ protection=s7.get_protection()
+ if cpu_info is None or order_code is None or not cpu_state or protection is None:
+  raise AssertionError("Snap7 CPU identification/state services returned incomplete data")
+ def c_text(value): return bytes(value).split(b"\x00",1)[0].decode("ascii",errors="replace")
+ cpu_identity={"module_type":c_text(cpu_info.ModuleTypeName),"module_name":c_text(cpu_info.ModuleName),
+               "copyright":c_text(cpu_info.Copyright),"serial":c_text(cpu_info.SerialNumber),
+               "order_code":c_text(order_code.OrderCode),"version":[int(order_code.V1),int(order_code.V2),int(order_code.V3)],
+               "state":cpu_state,"max_pdu":int(cp_info.MaxPduLength),"protection":int(protection.sch_schal)}
+ if cpu_profile == "anvil-s7-simulator":
+  if (cpu_identity["module_type"] != "Anvil S7 Simulator"
+      or cpu_identity["copyright"] != "Anvil sim; not Siemens"
+      or not cpu_identity["serial"].startswith("ANVIL-S7-")):
+   raise AssertionError(f"Anvil CPU identity profile was not applied: {cpu_identity}")
+ elif cpu_profile == "s7-315-2-pn-dp":
+  if cpu_identity["module_type"] != "CPU 315-2 PN/DP":
+   raise AssertionError(f"Snap7 S7-315 CPU identity profile was not applied: {cpu_identity}")
+ else: raise ValueError("unknown CPU profile")
+ if cpu_state != "S7CpuStatusRun" or cpu_identity["max_pdu"] < 240:
+  raise AssertionError(f"unexpected CPU state/communication parameters: {cpu_identity}")
  before=s7.db_read(1,0,1)[0]
  s7.db_write(1,0,bytearray([before^1]))
  if s7.db_read(1,0,1)[0] != (before^1): raise AssertionError("S7 write/readback failed")
+ marker=int.from_bytes(s7.read_area(Area.MK,0,0,1),"big")
+ s7.write_area(Area.MK,0,0,bytearray([marker^4]))
+ if int.from_bytes(s7.read_area(Area.MK,0,0,1),"big") != marker^4:
+  raise AssertionError("S7 marker memory write/readback failed")
+ output=bytearray(s7.read_area(Area.PA,0,0,1)); output[0]^=8
+ s7.write_area(Area.PA,0,0,output)
+ if s7.read_area(Area.PA,0,0,1) != output:
+  raise AssertionError("S7 output process image write/readback failed")
+ s7.read_area(Area.PE,0,0,1)
 finally:
  if s7.get_connected(): s7.disconnect()
-modbus=ModbusTcpClient("127.0.0.1",port=modbus_port,timeout=3)
+modbus=ModbusTcpClient(host,port=modbus_port,timeout=3)
 try:
  if not modbus.connect(): raise AssertionError("PyModbus did not connect")
  initial=modbus.read_coils(0,count=1,device_id=1)
@@ -49,7 +82,39 @@ try:
  if written.isError() or readback.isError() or readback.bits[0] is not True: raise AssertionError(f"Modbus write/readback failed: {written!r}, {readback!r}")
 finally:
  modbus.close()
-print(json.dumps({"s7":"COTP and Snap7 read/write passed","modbus":"coil read/write passed"}))
+print(json.dumps({"s7":"COTP, CPU info/state, order code, communication parameters, protection, and Snap7 DB/M/I/Q access passed",
+                  "cpu_profile":cpu_profile,"cpu_identity":cpu_identity,
+                  "modbus":"coil read/write passed","host":host}))
+'''
+
+BRIDGE_PEER_PROBE = r'''import sys
+protocol,host,port=sys.argv[1],sys.argv[2],int(sys.argv[3])
+if protocol == "s7":
+ from snap7.client import Client as Snap7Client
+ client=Snap7Client()
+ try:
+  client.connect(host,0,1,tcp_port=port)
+  if not client.get_connected(): raise AssertionError("bridge peer could not connect to published S7 endpoint")
+  before=client.db_read(1,0,1)[0]; client.db_write(1,0,bytearray([before^1]))
+  if client.db_read(1,0,1)[0] != (before^1): raise AssertionError("bridge peer S7 write/readback failed")
+ finally:
+  if client.get_connected(): client.disconnect()
+elif protocol == "modbus":
+ from pymodbus.client import ModbusTcpClient
+ client=ModbusTcpClient(host,port=port,timeout=3)
+ try:
+  if not client.connect(): raise AssertionError("bridge peer could not connect to published Modbus endpoint")
+  before=client.read_coils(0,count=1,device_id=1)
+  if before.isError(): raise AssertionError(f"bridge peer Modbus read failed: {before!r}")
+  desired=not before.bits[0]
+  written=client.write_coil(0,desired,device_id=1)
+  after=client.read_coils(0,count=1,device_id=1)
+  if written.isError() or after.isError() or after.bits[0] is not desired:
+   raise AssertionError(f"bridge peer Modbus write/readback failed: {written!r}, {after!r}")
+ finally:
+  client.close()
+else: raise ValueError("unknown probe protocol")
+print(protocol+" bridge-peer read/write passed")
 '''
 
 WINDOWS_HOST_PROBE = r'''const net=require("net");
@@ -102,6 +167,16 @@ def free_loopback_port(excluded: set[int]) -> int:
     raise RuntimeError("Could not reserve distinct loopback ports for S7 and Modbus")
 
 
+def docker_bridge_gateway(client: docker.DockerClient) -> str:
+    """Return the host-side IPv4 gateway used by peers on Docker's default bridge."""
+    bridge = client.networks.get("bridge")
+    config = (bridge.attrs.get("IPAM") or {}).get("Config") or []
+    gateway = next((item.get("Gateway") for item in config if item.get("Gateway")), None)
+    if not gateway:
+        raise RuntimeError("Docker's default bridge has no IPv4 gateway for a non-loopback bind test")
+    return gateway
+
+
 def main() -> None:
     if not all(os.environ.get(key) for key in ("ANVIL_PLC_IMAGE", "ANVIL_MODBUS_IMAGE")):
         raise RuntimeError("Set ANVIL_PLC_IMAGE and ANVIL_MODBUS_IMAGE to local runtime images")
@@ -118,6 +193,8 @@ def main() -> None:
             subnet = str(selected_subnet)
         else:
             subnet = free_subnet(docker_client)
+        bridge_peer = os.environ.get("ANVIL_VERIFY_BRIDGE_PEER") == "1"
+        publish_ip = docker_bridge_gateway(docker_client) if bridge_peer else "127.0.0.1"
         plc_port = free_loopback_port(set())
         modbus_port = free_loopback_port({plc_port})
         network = ip_network(subnet)
@@ -131,9 +208,18 @@ def main() -> None:
                     "name": "S7 loopback",
                     "ip": str(network.network_address + 10),
                     "external_access": True,
-                    "external_host_ip": "127.0.0.1",
+                    "external_host_ip": publish_ip,
                     "external_port": plc_port,
-                    "config": {"components": [{"type": "valve", "name": "test", "initial_state": False}]},
+                    "config": {"cpu_profile": os.environ.get("ANVIL_S7_CPU_PROFILE", "s7-315-2-pn-dp"),
+                               "components": [
+                                   {"type": "valve", "name": "test", "initial_state": False},
+                                   {"type": "io_channel", "name": "probe marker", "area": "M",
+                                    "direction": "output", "byte_offset": 0, "bit_offset": 0},
+                                   {"type": "io_channel", "name": "probe input", "area": "I",
+                                    "direction": "input", "byte_offset": 0, "bit_offset": 0},
+                                   {"type": "io_channel", "name": "probe output", "area": "Q",
+                                    "direction": "output", "byte_offset": 0, "bit_offset": 0},
+                               ]},
                 },
                 {
                     "node_id": "host-modbus",
@@ -141,7 +227,7 @@ def main() -> None:
                     "name": "Modbus loopback",
                     "ip": str(network.network_address + 11),
                     "external_access": True,
-                    "external_host_ip": "127.0.0.1",
+                    "external_host_ip": publish_ip,
                     "external_port": modbus_port,
                     "config": {"unit_id": 1, "port": 1502, "points": [
                         {"type": "coil", "name": "test", "address": 0, "initial_value": False},
@@ -165,7 +251,8 @@ def main() -> None:
 
         probe_context = "host-process"
         try:
-            sys.argv = ["host-probe", str(plc_port), str(modbus_port)]
+            sys.argv = ["host-probe", str(plc_port), str(modbus_port), publish_ip,
+                        os.environ.get("ANVIL_S7_CPU_PROFILE", "s7-315-2-pn-dp")]
             exec(compile(PROTOCOL_PROBE, "<host-probe>", "exec"), {})
         except Exception as host_error:
             windows_node = os.environ.get("ANVIL_WINDOWS_NODE")
@@ -187,6 +274,8 @@ def main() -> None:
                     "For WSL with Windows localhost forwarding, set ANVIL_WINDOWS_NODE "
                     "to a Windows node.exe path and retry."
                 ) from host_error
+            if bridge_peer:
+                raise RuntimeError("Windows host probe cannot be combined with the Docker bridge-peer test") from host_error
             result = subprocess.run(
                 [windows_node, "-e", WINDOWS_HOST_PROBE, str(plc_port), str(modbus_port)],
                 capture_output=True,
@@ -207,12 +296,44 @@ def main() -> None:
             print(result.stdout.decode("utf-8", errors="replace").strip())
             probe_context = "windows-host-node"
 
+        if bridge_peer:
+            helpers = []
+            try:
+                source_script = BRIDGE_PEER_PROBE
+                for protocol, image, port in (
+                    ("s7", os.environ["ANVIL_PLC_IMAGE"], plc_port),
+                    ("modbus", os.environ["ANVIL_MODBUS_IMAGE"], modbus_port),
+                ):
+                    helper = docker_client.containers.run(
+                        image,
+                        command=["python", "-c", source_script, protocol, publish_ip, str(port)],
+                        network="bridge", detach=True, user="65534:65534", read_only=True,
+                        cap_drop=["ALL"], security_opt=["no-new-privileges:true"],
+                        pids_limit=32, mem_limit="64m", cpu_quota=50_000,
+                        labels={"anvil.test": "external-protocol-bridge-peer", "anvil.test_scenario": scenario_id},
+                    )
+                    helpers.append(helper)
+                    status = helper.wait(timeout=20)
+                    output = helper.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+                    if status.get("StatusCode") != 0:
+                        raise RuntimeError(f"Bridge peer {protocol} ({image}) failed ({status}): {output[-1200:]}")
+                print(json.dumps({"bridge_peer": "S7 and Modbus passed from a separate container on Docker's default bridge",
+                                  "host_binding": publish_ip}))
+                probe_context += "+docker-bridge-peer"
+            finally:
+                for helper in helpers:
+                    try:
+                        helper.remove(force=True)
+                    except docker.errors.NotFound:
+                        pass
+
         print(json.dumps({
             "status": "passed",
-            "s7": f"Snap7 read/write through 127.0.0.1:{plc_port}",
-            "modbus": f"PyModbus coil read/write through 127.0.0.1:{modbus_port}",
+            "s7": f"Snap7 read/write through {publish_ip}:{plc_port}",
+            "modbus": f"PyModbus coil read/write through {publish_ip}:{modbus_port}",
             "probe_context": probe_context,
-            "scope": "same-host loopback only; no claim of remote-host reachability",
+            "scope": ("same-host Docker bridge peer; no claim of remote-host reachability" if bridge_peer
+                      else "same-host loopback only; no claim of remote-host reachability"),
         }))
     finally:
         if os.environ.get("ANVIL_KEEP_EXTERNAL_PROBE") != "1":

@@ -76,11 +76,14 @@ def main() -> int:
             raise AssertionError(f"Process sensor did not follow tank level: {original} -> {changed}")
 
         request(url, "/control", {"object_id": "level", "fault": True})
+        fault_start = request(url, "/exchange", {"node_id": "plc-1", "outputs": {}})["inputs"]["level-to-plc"]
         time.sleep(1.1)
         frozen = request(url, "/exchange", {"node_id": "plc-1", "outputs": {}})["inputs"]["level-to-plc"]
         quality = request(url, "/snapshot")["connections"][0]["quality"]
-        if frozen != changed or quality != "fault":
-            raise AssertionError(f"Sensor fault was not held/marked: value={frozen}, quality={quality}")
+        if frozen != fault_start or quality != "fault":
+            raise AssertionError(
+                f"Sensor fault was not held/marked: before={fault_start}, after={frozen}, quality={quality}"
+            )
 
         request(url, "/control", {"object_id": "level", "fault": False})
         time.sleep(1.1)

@@ -211,6 +211,14 @@ select:focus {
   font-weight: 750;
 }
 
+.deployment-elapsed {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .status-dot {
   width: 8px;
   height: 8px;
@@ -621,12 +629,16 @@ select:focus {
 }
 
 .node-state::before {
-  width: 7px;
-  height: 7px;
-  flex: 0 0 7px;
-  border-radius: 50%;
-  background: #9aa7b3;
-  content: "";
+  display: inline-grid;
+  width: 11px;
+  height: 11px;
+  flex: 0 0 11px;
+  place-items: center;
+  color: #b5c0ca;
+  font-size: 11px;
+  font-weight: 900;
+  line-height: 1;
+  content: "○";
 }
 
 .drawflow-node.runtime-running .node-state {
@@ -636,12 +648,11 @@ select:focus {
 }
 
 .drawflow-node.runtime-running .node-state::before {
-  background: var(--success);
-  box-shadow: 0 0 7px var(--success);
+  color: var(--success);
+  content: "✓";
 }
 
 .drawflow-node.runtime-error .node-state,
-.drawflow-node.runtime-exited .node-state,
 .drawflow-node.runtime-dead .node-state,
 .drawflow-node.runtime-unhealthy .node-state,
 .drawflow-node.runtime-missing .node-state {
@@ -651,14 +662,25 @@ select:focus {
 }
 
 .drawflow-node.runtime-error .node-state::before,
-.drawflow-node.runtime-exited .node-state::before,
 .drawflow-node.runtime-dead .node-state::before,
 .drawflow-node.runtime-unhealthy .node-state::before,
 .drawflow-node.runtime-missing .node-state::before {
-  background: var(--danger);
-  box-shadow: 0 0 7px var(--danger);
+  color: var(--danger);
+  content: "!";
 }
 
+.drawflow-node.runtime-exited .node-state {
+  border-color: #626e79;
+  background: #252d35;
+  color: #d4dce3;
+}
+
+.drawflow-node.runtime-exited .node-state::before {
+  color: #aab5bf;
+  content: "■";
+}
+
+.drawflow-node.runtime-paused .node-state,
 .drawflow-node.runtime-starting .node-state,
 .drawflow-node.runtime-restarting .node-state {
   border-color: #9c743d;
@@ -666,14 +688,20 @@ select:focus {
   color: #ffe2ad;
 }
 
+.drawflow-node.runtime-paused .node-state::before { color: #ffd083; content: "Ⅱ"; }
+.drawflow-node.runtime-created .node-state { border-color: #496b8e; background: #1d3041; color: #c5e4ff; }
+.drawflow-node.runtime-created .node-state::before { color: #83c7ff; content: "✓"; }
+
 .drawflow-node.runtime-starting .node-state::before,
 .drawflow-node.runtime-restarting .node-state::before {
-  background: var(--accent);
-  box-shadow: 0 0 7px var(--accent);
+  color: var(--accent);
+  content: "↻";
 }
 
 .node-health-status { display: block; margin: 4px 0; color: var(--accent-bright); }
-.node-runtime-error { margin: 5px 0; padding: 7px; border-left: 3px solid var(--danger); background: var(--panel-raised); color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.node-runtime-error { margin: 5px 8px; padding: 7px; border-left: 3px solid var(--danger); background: var(--panel-raised); color: var(--text); font-size: 12px; overflow-wrap: anywhere; white-space: normal; }
+.node-runtime-error[hidden] { display: none; }
+.node-resource-warning { margin: 5px 8px; padding: 7px; border-left: 3px solid var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--panel-raised)); color: var(--text); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; white-space: normal; }
 
 .node-runtime-metrics {
   display: block;
@@ -753,7 +781,6 @@ select:focus {
 .drawflow-node.node-attacker-station { border-color: color-mix(in srgb, var(--node-accent) 38%, #34404a); }
 
 .drawflow-node.runtime-error .node-state,
-.drawflow-node.runtime-exited .node-state,
 .drawflow-node.runtime-dead .node-state,
 .drawflow-node.runtime-unhealthy .node-state,
 .drawflow-node.runtime-missing .node-state { color: #ffd6d4; }

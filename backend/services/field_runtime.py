@@ -5,7 +5,12 @@ from ipaddress import ip_network
 from devices import DEVICE_REGISTRY
 
 FIELD_NODE_ID = "__anvil_field__"
-FIELD_RUNTIME_CONTRACT_VERSION = 1
+FIELD_RUNTIME_CONTRACT_VERSION = 2
+
+
+def _field_quality_path(node_id):
+    suffix = hashlib.sha256(node_id.encode()).hexdigest()[:16]
+    return f"/var/lib/anvil/field-quality/{suffix}/links.json"
 
 
 def add_field_runtime(payload, devices):
@@ -16,9 +21,10 @@ def add_field_runtime(payload, devices):
         for link in payload.signal_connections
     }
     linked_field_zones = {item.zone_id for item in payload.field_objects if item.object_id in connected_fields}
-    if len(linked_field_zones) > 1:
+    configured_zone = payload.field_runtime.zone_id
+    if configured_zone is None and len(linked_field_zones) > 1:
         raise ValueError("connected field objects span multiple Purdue zones; one field runtime zone is required")
-    zone_id = next(iter(linked_field_zones), payload.field_objects[0].zone_id)
+    zone_id = configured_zone or next(iter(linked_field_zones), payload.field_objects[0].zone_id)
     zone = next((item for item in payload.network.zones if item.zone_id == zone_id), None)
     network = ip_network(zone.subnet if zone else payload.network.subnet)
     used = {item["ip"] for item in devices if item.get("zone_id", "default") == zone_id}
@@ -33,6 +39,10 @@ def add_field_runtime(payload, devices):
              "ip": address, "network_mode": None, "zone_id": zone_id,
              "zone_subnet": str(network), "zoned": bool(payload.network.zones), "config": {
                  "contract_version": FIELD_RUNTIME_CONTRACT_VERSION,
+                 "cycle_ms": payload.field_runtime.cycle_ms,
+                 "bridge_timeout_ms": payload.field_runtime.bridge_timeout_ms,
+                 "synchronization_timeout_ms": payload.field_runtime.synchronization_timeout_ms,
+                 "runtime_zone_id": zone_id,
                  "objects": [item.model_dump(mode="json") for item in payload.field_objects],
                  "connections": [item.model_dump(mode="json") for item in payload.signal_connections],
                  "process_connections": [item.model_dump(mode="json") for item in payload.process_connections],
@@ -118,5 +128,19 @@ def add_field_runtime(payload, devices):
             device["config"]["field_bridge"] = {
                 "url": f"http://{bridge_host}:{bridge_port}/exchange",
                 "node_id": device["node_id"], "bindings": bindings,
+                "stale_timeout_ms": payload.field_runtime.bridge_timeout_ms,
+                **({"quality_path": "/var/lib/anvil/field-quality/links.json"}
+                   if any(item["direction"] == "input" for item in bindings) else {}),
             }
+    devices_by_id = {item["node_id"]: item for item in devices}
+    for device in devices:
+        if device["device_type"] != "scada":
+            continue
+        for target in device.get("config", {}).get("targets", []):
+            source = devices_by_id.get(target["node_id"])
+            bindings = source.get("config", {}).get("field_bridge", {}).get("bindings", []) if source else []
+            input_addresses = sorted({item["address"] for item in bindings if item["direction"] == "input"})
+            if input_addresses:
+                target["field_quality_path"] = _field_quality_path(target["node_id"])
+                target["field_quality_addresses"] = input_addresses
     return [*runtime_devices, *generated_gateways]

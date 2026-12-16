@@ -32,10 +32,21 @@ Cada adaptador puede declarar `protocols` y `capabilities`. `GET
 tipo registrado. Son metadatos de catálogo: no habilitan una operación por sí
 solos ni prueban fidelidad. Por ejemplo, `plc-s7` declara `s7comm`,
 `modbus-tcp` declara Modbus TCP y RTU virtual, y `scada` declara clientes
-S7/Modbus TCP. La HMI declara el mismo par de clientes con escritura
-autorizada, alarmas y sinóptico. OPC UA, DNP3, IEC-104, EtherNet/IP, Profinet e IEC 61850 no deben
+S7/Modbus TCP y el cliente Modbus RTU virtual. La HMI declara clientes
+S7/Modbus TCP con escritura autorizada, alarmas y sinóptico. OPC UA, DNP3,
+IEC-104, EtherNet/IP, Profinet e IEC 61850 no deben
 aparecer como capacidades hasta que existan runtime, configuración,
 operaciones y pruebas.
+
+El registro de protocolos de `backend/devices/protocols.py` es el contrato
+común para esos identificadores. `GET /api/scenarios/protocols` devuelve
+transporte, rol cliente/servidor, estado (`implemented` o `planned`), indicador
+`available` y referencias de evidencia. Los adaptadores visibles solo pueden
+referenciar perfiles registrados como `implemented`; un protocolo planificado
+no se puede anunciar como funcional. Para incorporar otro protocolo, añade un
+perfil respaldado por pruebas de runtime y registra después el adaptador que lo
+usa. El registro no instala código ni crea un servidor: ambos siguen formando
+parte del backend/runtime revisado y empaquetado por el operador.
 
 ## Recorrido de una configuración
 
@@ -179,7 +190,10 @@ Ejemplos existentes para comparar: `backend/devices/plc_s7.py`,
 La prueba `test_documented_device_extension_is_visible_and_creatable_through_api`
 registra un adaptador efímero y verifica que su descriptor aparece en
 `GET /api/scenarios/catalog`, que `DeviceInput` aplica su esquema Pydantic y que
-se puede crear un escenario por API con esa configuración. La prueba hermana
+se puede crear un escenario por API con esa configuración. El modelo del ejemplo
+usa `extra="forbid"`; la prueba confirma que un campo desconocido produce HTTP
+422. También construye el runtime y comprueba que el adaptador produce sus
+opciones de contenedor. La prueba hermana
 `test_registered_device_config_schema_is_selected_without_changing_device_input`
 comprueba la construcción del runtime. Ejecuta ambas desde la raíz:
 

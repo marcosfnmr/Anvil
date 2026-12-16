@@ -10,6 +10,8 @@ registerComponentType("remote_input", {
   fields: [
     { path: "name", label: "Nombre de la entrada", type: "text", full: true },
     { path: "db", label: "DB local", type: "number", min: 1 },
+    { path: "byte_offset", label: "Byte DB local · vacío = automático", type: "number", min: 0 },
+    { path: "bit_offset", label: "Bit BOOL local · vacío = automático", type: "number", min: 0, max: 7 },
     { path: "data_type", label: "Tipo", type: "select", options: [{ value: "BOOL", label: "BOOL" }, { value: "REAL", label: "REAL" }] },
     { path: "source_node_id", label: "PLC emisor", type: "select", options: [], full: true },
     { path: "source_address", label: "Señal que lee este PLC", type: "select", options: [], full: true },
@@ -25,6 +27,10 @@ registerComponentType("remote_input", {
 export function s7Signals(device) {
   const cursors = new Map();
   const points = [];
+  const advanceCursor = (key, byte, bit = 0) => {
+    const current = cursors.get(key) || [0, 0];
+    if (byte * 8 + bit > current[0] * 8 + current[1]) cursors.set(key, [byte, bit]);
+  };
   for (const component of device?.config?.components || []) {
     const area=component.type==='io_channel'?(component.area||'DB'):'DB', key=`${area}:${area==='DB'?component.db:0}`;
     let [byte, bit] = cursors.get(key) || [0, 0];
@@ -32,13 +38,16 @@ export function s7Signals(device) {
       if (bit) byte++;
       if (component.data_type === 'REAL' && byte % 2) byte++;
       points.push({ address: component.data_type === 'BOOL' ? (area==='DB'?`DB${component.db}.DBX${byte}.0`:`${area}${byte}.0`) : (area==='DB'?`DB${component.db}.DBD${byte}`:`${area}D${byte}`), name: component.name, label: component.name, data_type: component.data_type, unit: component.unit, channel_id: component.channel_id });
-      cursors.set(key, [byte + (component.data_type === 'REAL' ? 4 : 1), 0]);
+      advanceCursor(key, byte + (component.data_type === 'REAL' ? 4 : 1), 0);
       continue;
     }
     const real = component.type === "analog_sensor" || component.type === "remote_input" && component.data_type === "REAL";
     if (real || component.type === "pump") {
-      if (bit) byte += 1;
-      if (byte % 2) byte += 1;
+      if (Number.isInteger(component.byte_offset)) byte = component.byte_offset;
+      else {
+        if (bit) byte += 1;
+        if (byte % 2) byte += 1;
+      }
       bit = 0;
       if (component.type === "pump") {
         points.push({ address: `DB${component.db}.DBX${byte}.0`, name: component.name, label: `${component.name} · orden`, data_type: "BOOL" });
@@ -49,11 +58,15 @@ export function s7Signals(device) {
         byte += 4;
       }
     } else {
+      if (Number.isInteger(component.byte_offset)) {
+        byte = component.byte_offset;
+        bit = Number.isInteger(component.bit_offset) ? component.bit_offset : 0;
+      }
       if (component.type !== "remote_input") points.push({ address: `DB${component.db}.DBX${byte}.${bit}`, name: component.name, label: component.name, data_type: "BOOL" });
       bit += 1;
       if (bit === 8) { byte += 1; bit = 0; }
     }
-      cursors.set(key, [byte, bit]);
+      advanceCursor(key, byte, bit);
   }
   return points;
 }

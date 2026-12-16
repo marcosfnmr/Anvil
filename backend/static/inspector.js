@@ -1,5 +1,5 @@
 import { getComponentType, listComponentTypesForDevice } from "./components/registry.js?v=field-live-3";
-import { s7Signals } from "./components/remote_input.js?v=field-live-3";
+import { s7Signals } from "./components/remote_input.js?v=s7-explicit-addresses-1";
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -61,7 +61,7 @@ function renderField(field, value, attributes) {
 }
 
 export class Inspector {
-  constructor(element, { onChange, onRemove, onReadHmi, onWriteHmi, onAcknowledgeHmi, onReadScada, onWriteScada, onAcknowledgeScada, onPublishComponent, onImportDeviceProfile, onExportDeviceProfile, getDevices, getZones, getNetworkRoutes, getDeviceServices, isDirty, onNetworkRoutesChange } = {}) {
+  constructor(element, { onChange, onRemove, onReadHmi, onWriteHmi, onAcknowledgeHmi, onReadScada, onWriteScada, onAcknowledgeScada, onPublishComponent, onImportDeviceProfile, onExportDeviceProfile, onExportDeviceProfileCsv, getDevices, getZones, getNetworkRoutes, getDeviceServices, isDirty, onNetworkRoutesChange } = {}) {
     this.element = element;
     this.onChange = onChange || (() => {});
     this.onRemove = onRemove || (() => {});
@@ -74,6 +74,7 @@ export class Inspector {
     this.onPublishComponent = onPublishComponent || (() => {});
     this.onImportDeviceProfile = onImportDeviceProfile || (() => {});
     this.onExportDeviceProfile = onExportDeviceProfile || (() => {});
+    this.onExportDeviceProfileCsv = onExportDeviceProfileCsv || (() => {});
     this.getDevices = getDevices || (() => []);
     this.getZones = getZones || (() => []);
     this.getNetworkRoutes = getNetworkRoutes || (() => []);
@@ -106,6 +107,7 @@ export class Inspector {
           ...(this.data.device_type === "scada" ? [
             { path: "config.poll_interval_ms", label: "Periodo de sondeo (ms)", value: this.data.config.poll_interval_ms ?? 1000, min: 250, max: 60000, step: 50 },
             { path: "config.history_capacity", label: "Muestras históricas", value: this.data.config.history_capacity ?? 600, min: 1, max: 10000 },
+            { path: "config.history_retention_days", label: "Retención del histórico (días; 0 = desactivada)", help: "Elimina periódicamente muestras antiguas de este SCADA. No afecta a alarmas ni reconocimientos.", value: this.data.config.history_retention_days ?? 0, min: 0, max: 3650, step: 1 },
             { path: "config.durable_history_capacity", label: "Buffer durable pendiente", value: this.data.config.durable_history_capacity ?? 100000, min: 1000, max: 100000, step: 1000 },
             { path: "config.durable_history_max_bytes", label: "Presupuesto de muestras pendientes (bytes)", value: this.data.config.durable_history_max_bytes ?? 134217728, min: 16777216, max: 536870912, step: 16777216 },
           ] : []),
@@ -132,29 +134,28 @@ export class Inspector {
             { path: "config.port", label: isRtu ? "Puerto del túnel serie raw TCP" : "Puerto del contenedor", value: this.data.config.port, min: 1, max: 65535 },
             ...(isRtu ? [
               { path: "config.baudrate", label: "Baudios nominales", value: this.data.config.baudrate ?? 19200, type: "select", options: [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200].map(value => ({ value: String(value), label: String(value) })) },
-            ] : [
-              { path: "config.response_delay_ms", label: "Retardo de respuesta (ms)", value: this.data.config.response_delay_ms ?? 0, min: 0, max: 10000, step: 10 },
-              { path: "config.response_jitter_ms", label: "Variación adicional máx. (ms)", value: this.data.config.response_jitter_ms ?? 0, min: 0, max: 10000, step: 10 },
-              { path: "config.response_jitter_distribution", label: "Distribución del jitter", value: this.data.config.response_jitter_distribution ?? "deterministic", type: "select", options: [
+            ] : []),
+            { path: "config.response_delay_ms", label: "Retardo de respuesta (ms)", value: this.data.config.response_delay_ms ?? 0, min: 0, max: 10000, step: 10 },
+            { path: "config.response_jitter_ms", label: "Variación adicional máx. (ms)", value: this.data.config.response_jitter_ms ?? 0, min: 0, max: 10000, step: 10 },
+            { path: "config.response_jitter_distribution", label: "Distribución del jitter", value: this.data.config.response_jitter_distribution ?? "deterministic", type: "select", options: [
                 { value: "deterministic", label: "Secuencia determinista" },
                 { value: "uniform", label: "Uniforme · 0 a máximo" },
                 { value: "normal", label: "Normal · centrada en la mitad" },
-              ] },
-              { path: "config.response_jitter_seed", label: "Semilla reproducible", value: this.data.config.response_jitter_seed ?? 0, min: 0, max: 2147483647, step: 1 },
-              { path: "config.fault_mode", label: "Fallo inducido", value: this.data.config.fault_mode ?? "none", type: "select", options: [
+            ] },
+            { path: "config.response_jitter_seed", label: "Semilla reproducible", value: this.data.config.response_jitter_seed ?? 0, min: 0, max: 2147483647, step: 1 },
+            { path: "config.fault_mode", label: "Fallo inducido", value: this.data.config.fault_mode ?? "none", type: "select", options: [
                 { value: "none", label: "Sin fallo" },
                 { value: "device_failure", label: "Excepción Modbus: device failure" },
-                { value: "disconnect", label: "Cerrar conexión sin responder" },
-              ] },
-              ...(faultEnabled ? [
-                { path: "config.fault_probability", label: "Probabilidad por solicitud (0–1)", value: this.data.config.fault_probability ?? 1, min: 0, max: 1, step: 0.01 },
-                { path: "config.fault_seed", label: "Semilla reproducible del fallo", value: this.data.config.fault_seed ?? 0, min: 0, max: 2147483647, step: 1 },
-              ] : []),
-            ]),
+                { value: "disconnect", label: isRtu ? "Omitir respuesta RTU (timeout)" : "Cerrar conexión sin responder" },
+            ] },
+            ...(faultEnabled ? [
+              { path: "config.fault_probability", label: "Probabilidad por solicitud (0–1)", value: this.data.config.fault_probability ?? 1, min: 0, max: 1, step: 0.01 },
+              { path: "config.fault_seed", label: "Semilla reproducible del fallo", value: this.data.config.fault_seed ?? 0, min: 0, max: 2147483647, step: 1 },
+            ] : []),
             ...(!isRtu ? [
-              { path: "external_access", label: "Habilitar acceso desde el host/red", value: this.data.external_access, type: "checkbox", full: true },
+              { path: "external_access", label: "Habilitar acceso desde el host/red", value: this.data.external_access, type: "checkbox", full: true, help: "Desactivado por defecto. Publica un relay solo al desplegar; la dirección 127.0.0.1 limita el acceso a esta máquina." },
               ...(this.data.external_access ? [
-                { path: "external_host_ip", label: "IP de escucha del host (127.0.0.1 para local)", value: this.data.external_host_ip || "127.0.0.1", type: "text", full: true },
+                { path: "external_host_ip", label: "IP de escucha del host", value: this.data.external_host_ip || "127.0.0.1", type: "text", full: true, help: "Usa 127.0.0.1 para clientes de esta máquina. Para aceptar conexiones desde otra máquina, elige la IPv4 de una interfaz del host y limita el acceso con el firewall; S7 y Modbus no autentican al cliente." },
                 { path: "external_port", label: "Puerto local del host", value: this.data.external_port, min: 1, max: 65535 },
               ] : []),
             ] : []),
@@ -164,8 +165,19 @@ export class Inspector {
             ...zoneField,
             { path: "config.rack", label: "Rack", value: this.data.config.rack, min: 0 },
             { path: "config.slot", label: "Slot", value: this.data.config.slot, min: 0 },
+            { path: "config.cpu_profile", label: "Perfil de identidad S7", value: this.data.config.cpu_profile ?? "s7-315-2-pn-dp", type: "select", full: true, options: [
+              { value: "s7-315-2-pn-dp", label: "S7-315-2 PN/DP · compatibilidad Snap7" },
+              { value: "anvil-s7-simulator", label: "Anvil S7 Simulator · identidad explícita" },
+            ] },
             { path: "config.db_size", label: "Tamaño DB", value: this.data.config.db_size, min: 1, full: true },
             { path: "config.scan_cycle_ms", label: "Ciclo PLC (ms)", value: this.data.config.scan_cycle_ms ?? 100, min: 10, max: 5000, step: 1, full: true },
+            { path: "config.scan_jitter_ms", label: "Variación adicional del ciclo (ms, máximo)", value: this.data.config.scan_jitter_ms ?? 0, min: 0, max: 10000, step: 1, full: true, help: "Suma un retardo pseudoaleatorio acotado a cada ciclo PLC. 0 conserva la cadencia fija. La distribución y semilla permiten repetir la secuencia." },
+            { path: "config.scan_jitter_distribution", label: "Distribución de variación del ciclo", value: this.data.config.scan_jitter_distribution ?? "deterministic", type: "select", options: [
+              { value: "deterministic", label: "Secuencia determinista" },
+              { value: "uniform", label: "Uniforme · 0 a máximo" },
+              { value: "normal", label: "Normal · centrada en la mitad" },
+            ], full: true },
+            { path: "config.scan_jitter_seed", label: "Semilla reproducible del ciclo", value: this.data.config.scan_jitter_seed ?? 0, min: 0, max: 2147483647, step: 1, full: true },
             { path: "config.retain_logic_state", label: "Conservar estado de bloques al recrear el PLC", value: this.data.config.retain_logic_state ?? false, type: "checkbox", full: true, help: "Guarda SR, TON, CTU, secuenciador e histéresis en un volumen gestionado por Anvil. Se elimina al borrar el escenario." },
             { path: "config.response_delay_ms", label: "Retardo de respuesta S7 (ms)", value: this.data.config.response_delay_ms ?? 0, min: 0, max: 10000, step: 10, full: true },
             { path: "config.response_jitter_ms", label: "Variación adicional S7 máx. (ms)", value: this.data.config.response_jitter_ms ?? 0, min: 0, max: 10000, step: 10, full: true },
@@ -183,9 +195,9 @@ export class Inspector {
               { path: "config.fault_probability", label: "Probabilidad de timeout por solicitud (0–1)", value: this.data.config.fault_probability ?? 1, min: 0, max: 1, step: 0.01, full: true },
               { path: "config.fault_seed", label: "Semilla reproducible del fallo S7", value: this.data.config.fault_seed ?? 0, min: 0, max: 2147483647, step: 1, full: true },
             ] : []),
-            { path: "external_access", label: "Habilitar acceso desde el host/red", value: this.data.external_access, type: "checkbox", full: true },
+            { path: "external_access", label: "Habilitar acceso desde el host/red", value: this.data.external_access, type: "checkbox", full: true, help: "Desactivado por defecto. Publica un relay solo al desplegar; la dirección 127.0.0.1 limita el acceso a esta máquina." },
             ...(this.data.external_access ? [
-              { path: "external_host_ip", label: "IP de escucha del host (127.0.0.1 para local)", value: this.data.external_host_ip || "127.0.0.1", type: "text", full: true },
+              { path: "external_host_ip", label: "IP de escucha del host", value: this.data.external_host_ip || "127.0.0.1", type: "text", full: true, help: "Usa 127.0.0.1 para clientes de esta máquina. Para aceptar conexiones desde otra máquina, elige la IPv4 de una interfaz del host y limita el acceso con el firewall; S7 y Modbus no autentican al cliente." },
               { path: "external_port", label: "Puerto local del host", value: this.data.external_port, min: 1, max: 65535 },
             ] : []),
           ],
@@ -206,13 +218,6 @@ export class Inspector {
         if (input.dataset.deviceField === "config.transport") {
           if (value === "rtu") {
             this.data.config.unit_id = Math.min(247, Math.max(1, Number(this.data.config.unit_id) || 1));
-            this.data.config.response_delay_ms = 0;
-            this.data.config.response_jitter_ms = 0;
-            this.data.config.response_jitter_distribution = "deterministic";
-            this.data.config.response_jitter_seed = 0;
-            this.data.config.fault_mode = "none";
-            this.data.config.fault_probability = 1;
-            this.data.config.fault_seed = 0;
           }
           this.render(this.data);
         }
@@ -239,8 +244,10 @@ export class Inspector {
         const emptyInputRange = entries[index]?.type === "io_channel" && entries[index].direction === "input"
           && entries[index].data_type === "REAL" && ["min_value", "max_value"].includes(input.dataset.componentField)
           && input.value === "";
-        const fieldValue = emptyInputRange ? undefined : emptyAddress ? null : parseInput(input);
-        if (emptyInputRange) delete entries[index][input.dataset.componentField];
+        const emptyOptionalAddress = ["byte_offset", "bit_offset"].includes(input.dataset.componentField)
+          && input.value === "";
+        const fieldValue = emptyInputRange || emptyOptionalAddress ? undefined : emptyAddress ? null : parseInput(input);
+        if (emptyInputRange || emptyOptionalAddress) delete entries[index][input.dataset.componentField];
         else setPath(entries[index], input.dataset.componentField, fieldValue);
         if (entries[index]?.type === "io_channel" &&
             (input.dataset.componentField === "byte_offset" && fieldValue === null ||
@@ -250,6 +257,7 @@ export class Inspector {
         if (entries[index].type === "io_channel" && event.type === "change" && ["direction", "data_type", "area"].includes(input.dataset.componentField)) this.render(this.data, this.componentIndex);
         if (entries[index].type === "remote_input" && event.type === "change") {
           const component = entries[index];
+          if (input.dataset.componentField === "data_type" && fieldValue === "REAL") delete component.bit_offset;
           if (["source_node_id", "data_type"].includes(input.dataset.componentField)) {
             component.source_address = "";
             component.source_name = null;
@@ -287,6 +295,10 @@ export class Inspector {
       if (!this.data) return;
       if (event.target.closest("[data-export-device-profile]")) {
         this.onExportDeviceProfile(this.data.node_id);
+        return;
+      }
+      if (event.target.closest("[data-export-device-profile-csv]")) {
+        this.onExportDeviceProfileCsv(this.data.node_id);
         return;
       }
       if (event.target.closest("[data-import-device-profile]")) {
@@ -432,7 +444,7 @@ export class Inspector {
         const outputs = this.plcTimerCandidates("output");
         if (!inputs.length || !outputs.length) return;
         this.data.config.timers ??= [];
-        this.data.config.timers.push({ name: `TON ${this.data.config.timers.length + 1}`, mode: "ton", input_component: inputs[0].name, output_component: outputs[0].name, preset_ms: 1000 });
+        this.data.config.timers.push({ name: `Temporizador ${this.data.config.timers.length + 1}`, mode: "ton", input_component: inputs[0].name, output_component: outputs[0].name, preset_ms: 1000 });
         this.onChange(clone(this.data)); this.render(this.data); return;
       }
       if (event.target.closest("[data-plc-boolean-add]") && this.data?.device_type === "plc-s7" && !this.locked) {
@@ -440,7 +452,39 @@ export class Inspector {
         const outputs = this.plcLogicOutputCandidates();
         if (inputs.length < 2 || !outputs.length) return;
         this.data.config.boolean_rules ??= [];
-        this.data.config.boolean_rules.push({ name: `BOOL ${this.data.config.boolean_rules.length + 1}`, input_a_component: inputs[0].name, input_b_component: inputs[1].name, output_component: outputs[0].name, operator: "and" });
+        this.data.config.boolean_rules.push({ name: `BOOL ${this.data.config.boolean_rules.length + 1}`, input_a_component: inputs[0].name, input_b_component: inputs[1].name, extra_inputs: [], parallel_branches: [], output_component: outputs[0].name, operator: "and" });
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      const addBooleanContact = event.target.closest("[data-plc-boolean-contact-add]");
+      if (addBooleanContact && this.data?.device_type === "plc-s7" && !this.locked) {
+        const rule = this.data.config.boolean_rules?.[Number(addBooleanContact.dataset.plcBooleanContactAdd)];
+        if (!rule) return;
+        rule.extra_inputs ??= [];
+        const used = new Set([rule.input_a_component, rule.input_b_component, ...rule.extra_inputs.map(item => item.component)]);
+        const next = this.plcBooleanCandidates().find(item => !used.has(item.name));
+        if (rule.extra_inputs.length >= 6 || !next) return;
+        rule.extra_inputs.push({ component: next.name, negated: false });
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      const addParallelBranch = event.target.closest("[data-plc-boolean-branch-add]");
+      if (addParallelBranch && this.data?.device_type === "plc-s7" && !this.locked) {
+        const rule = this.data.config.boolean_rules?.[Number(addParallelBranch.dataset.plcBooleanBranchAdd)];
+        const inputs = this.plcBooleanCandidates();
+        if (!rule || inputs.length < 2 || (rule.parallel_branches || []).length >= 7) return;
+        rule.operator = "and";
+        rule.parallel_branches ??= [];
+        rule.parallel_branches.push({ contacts: [{ component: inputs[0].name }, { component: inputs[1].name }] });
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      const addBranchContact = event.target.closest("[data-plc-boolean-branch-contact-add]");
+      if (addBranchContact && this.data?.device_type === "plc-s7" && !this.locked) {
+        const rule = this.data.config.boolean_rules?.[Number(addBranchContact.dataset.plcBooleanIndex)];
+        const branch = rule?.parallel_branches?.[Number(addBranchContact.dataset.plcBooleanBranchIndex)];
+        if (!branch || branch.contacts.length >= 8) return;
+        const used = new Set(branch.contacts.map(contact => contact.component));
+        const next = this.plcBooleanCandidates().find(item => !used.has(item.name));
+        if (!next) return;
+        branch.contacts.push({ component: next.name });
         this.onChange(clone(this.data)); this.render(this.data); return;
       }
       if (event.target.closest("[data-plc-latch-add]") && this.data?.device_type === "plc-s7" && !this.locked) {
@@ -448,7 +492,15 @@ export class Inspector {
         const outputs = this.plcLogicOutputCandidates();
         if (inputs.length < 2 || !outputs.length) return;
         this.data.config.latches ??= [];
-        this.data.config.latches.push({ name: `SR ${this.data.config.latches.length + 1}`, set_component: inputs[0].name, reset_component: inputs[1].name, output_component: outputs[0].name });
+        this.data.config.latches.push({ name: `Memoria ${this.data.config.latches.length + 1}`, set_component: inputs[0].name, reset_component: inputs[1].name, output_component: outputs[0].name, priority: "set" });
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      if (event.target.closest("[data-plc-edge-trigger-add]") && this.data?.device_type === "plc-s7" && !this.locked) {
+        const inputs = this.plcBooleanCandidates();
+        const outputs = this.plcLogicOutputCandidates();
+        if (!inputs.length || !outputs.length) return;
+        this.data.config.edge_triggers ??= [];
+        this.data.config.edge_triggers.push({ name: `Flanco ${this.data.config.edge_triggers.length + 1}`, input_component: inputs[0].name, output_component: outputs[0].name, mode: "r_trig" });
         this.onChange(clone(this.data)); this.render(this.data); return;
       }
       if (event.target.closest("[data-plc-counter-add]") && this.data?.device_type === "plc-s7" && !this.locked) {
@@ -495,9 +547,36 @@ export class Inspector {
         this.data.config.boolean_rules.splice(Number(removeBooleanRule.dataset.plcBooleanRemove), 1);
         this.onChange(clone(this.data)); this.render(this.data); return;
       }
+      const removeBooleanContact = event.target.closest("[data-plc-boolean-contact-remove]");
+      if (removeBooleanContact && this.data?.device_type === "plc-s7" && !this.locked) {
+        const rule = this.data.config.boolean_rules?.[Number(removeBooleanContact.dataset.plcBooleanIndex)];
+        if (!rule) return;
+        rule.extra_inputs.splice(Number(removeBooleanContact.dataset.plcBooleanContactRemove), 1);
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      const removeParallelBranch = event.target.closest("[data-plc-boolean-branch-remove]");
+      if (removeParallelBranch && this.data?.device_type === "plc-s7" && !this.locked) {
+        const rule = this.data.config.boolean_rules?.[Number(removeParallelBranch.dataset.plcBooleanIndex)];
+        if (!rule) return;
+        rule.parallel_branches.splice(Number(removeParallelBranch.dataset.plcBooleanBranchRemove), 1);
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      const removeBranchContact = event.target.closest("[data-plc-boolean-branch-contact-remove]");
+      if (removeBranchContact && this.data?.device_type === "plc-s7" && !this.locked) {
+        const rule = this.data.config.boolean_rules?.[Number(removeBranchContact.dataset.plcBooleanIndex)];
+        const branch = rule?.parallel_branches?.[Number(removeBranchContact.dataset.plcBooleanBranchIndex)];
+        if (!branch || branch.contacts.length <= 1) return;
+        branch.contacts.splice(Number(removeBranchContact.dataset.plcBooleanBranchContactRemove), 1);
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
       const removeLatch = event.target.closest("[data-plc-latch-remove]");
       if (removeLatch && this.data?.device_type === "plc-s7" && !this.locked) {
         this.data.config.latches.splice(Number(removeLatch.dataset.plcLatchRemove), 1);
+        this.onChange(clone(this.data)); this.render(this.data); return;
+      }
+      const removeEdgeTrigger = event.target.closest("[data-plc-edge-trigger-remove]");
+      if (removeEdgeTrigger && this.data?.device_type === "plc-s7" && !this.locked) {
+        this.data.config.edge_triggers.splice(Number(removeEdgeTrigger.dataset.plcEdgeTriggerRemove), 1);
         this.onChange(clone(this.data)); this.render(this.data); return;
       }
       const removeCounter = event.target.closest("[data-plc-counter-remove]");
@@ -572,6 +651,8 @@ export class Inspector {
     this.element.addEventListener("change", (event) => this.handlePlcTimerField(event));
     this.element.addEventListener("input", (event) => this.handlePlcBooleanField(event));
     this.element.addEventListener("change", (event) => this.handlePlcBooleanField(event));
+    this.element.addEventListener("input", (event) => this.handlePlcEdgeTriggerField(event));
+    this.element.addEventListener("change", (event) => this.handlePlcEdgeTriggerField(event));
     this.element.addEventListener("input", (event) => this.handlePlcLatchField(event));
     this.element.addEventListener("change", (event) => this.handlePlcLatchField(event));
     this.element.addEventListener("input", (event) => this.handlePlcCounterField(event));
@@ -640,6 +721,29 @@ export class Inspector {
   }
 
   handlePlcBooleanField(event) {
+    const branchInput = event.target.closest("[data-plc-boolean-branch-contact-field]");
+    if (branchInput && this.data && this.data.device_type === "plc-s7" && !this.locked) {
+      const rule = this.data.config.boolean_rules?.[Number(branchInput.dataset.plcBooleanIndex)];
+      const branch = rule?.parallel_branches?.[Number(branchInput.dataset.plcBooleanBranchIndex)];
+      const contact = branch?.contacts?.[Number(branchInput.dataset.plcBooleanBranchContactIndex)];
+      if (!contact) return;
+      const field = branchInput.dataset.plcBooleanBranchContactField;
+      contact[field] = branchInput.type === "checkbox" ? branchInput.checked : branchInput.value;
+      this.onChange(clone(this.data));
+      if (field === "component") this.render(this.data);
+      return;
+    }
+    const extraInput = event.target.closest("[data-plc-boolean-extra-field]");
+    if (extraInput && this.data && this.data.device_type === "plc-s7" && !this.locked) {
+      const rule = this.data.config.boolean_rules?.[Number(extraInput.dataset.plcBooleanIndex)];
+      const contact = rule?.extra_inputs?.[Number(extraInput.dataset.plcBooleanExtraIndex)];
+      if (!contact) return;
+      const field = extraInput.dataset.plcBooleanExtraField;
+      contact[field] = extraInput.type === "checkbox" ? extraInput.checked : extraInput.value;
+      this.onChange(clone(this.data));
+      if (field === "component") this.render(this.data);
+      return;
+    }
     const input = event.target.closest("[data-plc-boolean-field]");
     if (!input || !this.data || this.data.device_type !== "plc-s7" || this.locked) return;
     const rule = this.data.config.boolean_rules?.[Number(input.dataset.plcBooleanIndex)];
@@ -647,6 +751,12 @@ export class Inspector {
     rule[input.dataset.plcBooleanField] = input.type === "checkbox" ? input.checked : input.value;
     if (input.dataset.plcBooleanField === "input_a_component" && rule.input_a_component === rule.input_b_component) {
       rule.input_b_component = this.plcBooleanCandidates().find(item => item.name !== rule.input_a_component)?.name || "";
+    }
+    const contacts = [rule.input_a_component, rule.input_b_component, ...(rule.extra_inputs || []).map(item => item.component)];
+    if (new Set(contacts).size !== contacts.length) {
+      const duplicate = contacts.at(-1);
+      const available = this.plcBooleanCandidates().find(item => !contacts.includes(item.name));
+      if (available) rule.extra_inputs[rule.extra_inputs.length - 1].component = available.name;
     }
     if (["input_a_component", "input_b_component", "output_component"].includes(input.dataset.plcBooleanField)) this.render(this.data);
     this.onChange(clone(this.data));
@@ -662,7 +772,18 @@ export class Inspector {
     if (field === "set_component" && latch.set_component === latch.reset_component) {
       latch.reset_component = this.plcBooleanCandidates().find(item => item.name !== latch.set_component)?.name || "";
     }
-    if (["set_component", "reset_component", "output_component"].includes(field)) this.render(this.data);
+    if (["set_component", "reset_component", "output_component", "priority"].includes(field)) this.render(this.data);
+    this.onChange(clone(this.data));
+  }
+
+  handlePlcEdgeTriggerField(event) {
+    const input = event.target.closest("[data-plc-edge-trigger-field]");
+    if (!input || !this.data || this.data.device_type !== "plc-s7" || this.locked) return;
+    const trigger = this.data.config.edge_triggers?.[Number(input.dataset.plcEdgeTriggerIndex)];
+    if (!trigger) return;
+    const field = input.dataset.plcEdgeTriggerField;
+    trigger[field] = input.value;
+    if (["input_component", "output_component", "mode"].includes(field)) this.render(this.data);
     this.onChange(clone(this.data));
   }
 
@@ -725,6 +846,7 @@ export class Inspector {
     const used = new Set([
       ...(this.data?.config?.control_rules || []).map(rule => rule.output_component),
       ...(this.data?.config?.boolean_rules || []).map(rule => rule.output_component),
+      ...(this.data?.config?.edge_triggers || []).map(trigger => trigger.output_component),
       ...(this.data?.config?.timers || []).map(timer => timer.output_component),
       ...(this.data?.config?.latches || []).map(latch => latch.output_component),
       ...(this.data?.config?.counters || []).map(counter => counter.output_component),
@@ -754,6 +876,7 @@ export class Inspector {
     const counters = this.data.config.counters || [];
     const sequences = this.data.config.sequences || [];
     const booleanRules = this.data.config.boolean_rules || [];
+    const edgeTriggers = this.data.config.edge_triggers || [];
     const booleanInputs = this.plcBooleanCandidates();
     return `<section class="inspector-section"><div class="inspector-section-title"><strong>Programa PLC · bloques ON/OFF</strong><button type="button" class="tiny-button" data-plc-logic-add ${!inputs.length || !outputs.length ? "disabled" : ""}>Añadir bloque</button></div>
       <p class="section-help">Control cíclico por histéresis: vincula una entrada REAL y una salida BOOL.</p>
@@ -766,33 +889,44 @@ export class Inspector {
         <label class="field"><span>Histéresis</span><input type="number" min="0.000001" step="any" value="${escapeHtml(rule.hysteresis)}" data-plc-logic-field="hysteresis" data-plc-logic-index="${index}" /></label>
       </div></article>`).join("") || '<p class="section-help">No hay bloques ON/OFF.</p>'}</section>
       <section class="inspector-section"><div class="inspector-section-title"><strong>Rung BOOL · contactos y AND / OR / XOR</strong><button type="button" class="tiny-button" data-plc-boolean-add ${booleanInputs.length < 2 || !this.plcLogicOutputCandidates().length ? "disabled" : ""}>Añadir rung</button></div>
-      <p class="section-help">Combina dos entradas BOOL para accionar una salida. Cada contacto puede ser normalmente abierto o cerrado; una entrada negada conduce cuando su señal está a 0. Solo las señales de entrada pueden usarse como contactos y cada salida admite un único bloque de control.</p>
-      ${booleanRules.map((rule, index) => { const inputB = booleanInputs.filter(item => item.name !== rule.input_a_component); return `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(rule.name)}</strong><button class="remove-component" type="button" data-plc-boolean-remove="${index}" aria-label="Eliminar bloque BOOL ${index + 1}">×</button></header><div class="component-card-body field-grid">
+      <p class="section-help">Combina contactos en serie (AND), cualquier contacto (OR), paridad (XOR) y ramas paralelas de contactos en serie. Cada contacto puede ser NO o NC. Las salidas admiten un único bloque de control.</p>
+      ${booleanRules.map((rule, index) => { const extras = rule.extra_inputs || []; const branches = rule.parallel_branches || []; const inputB = booleanInputs.filter(item => item.name !== rule.input_a_component && !extras.some(contact => contact.component === item.name)); const addable = booleanInputs.some(item => item.name !== rule.input_a_component && item.name !== rule.input_b_component && !extras.some(contact => contact.component === item.name)); return `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(rule.name)}</strong><button type="button" class="tiny-button" data-plc-boolean-contact-add="${index}" ${extras.length >= 6 || !addable ? "disabled" : ""}>Añadir contacto ${extras.length + 3}/8</button><button type="button" class="tiny-button" data-plc-boolean-branch-add="${index}" ${branches.length >= 7 || booleanInputs.length < 2 ? "disabled" : ""}>Añadir rama paralela ${branches.length + 1}/7</button><button class="remove-component" type="button" data-plc-boolean-remove="${index}" aria-label="Eliminar bloque BOOL ${index + 1}">×</button></header><div class="component-card-body field-grid">
         <label class="field"><span>Nombre del bloque</span><input type="text" maxlength="80" value="${escapeHtml(rule.name)}" data-plc-boolean-field="name" data-plc-boolean-index="${index}" /></label>
-        <label class="field"><span>Entrada BOOL A</span><select data-plc-boolean-field="input_a_component" data-plc-boolean-index="${index}">${booleanInputs.map(item => `<option value="${escapeHtml(item.name)}" ${rule.input_a_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
+        <label class="field"><span>Entrada BOOL A</span><select data-plc-boolean-field="input_a_component" data-plc-boolean-index="${index}">${booleanInputs.filter(item => item.name === rule.input_a_component || item.name !== rule.input_b_component && !extras.some(contact => contact.component === item.name)).map(item => `<option value="${escapeHtml(item.name)}" ${rule.input_a_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
         <label class="field"><span><input type="checkbox" data-plc-boolean-field="input_a_negated" data-plc-boolean-index="${index}" ${rule.input_a_negated ? "checked" : ""}> Contacto normalmente cerrado</span></label>
-        <label class="field"><span>Operador</span><select data-plc-boolean-field="operator" data-plc-boolean-index="${index}"><option value="and" ${rule.operator === "and" ? "selected" : ""}>AND · ambas activas</option><option value="or" ${rule.operator === "or" ? "selected" : ""}>OR · al menos una activa</option><option value="xor" ${rule.operator === "xor" ? "selected" : ""}>XOR · solo una activa</option></select></label>
+        <label class="field"><span>Operador</span><select data-plc-boolean-field="operator" data-plc-boolean-index="${index}" ${branches.length ? "disabled" : ""}><option value="and" ${rule.operator === "and" ? "selected" : ""}>AND · todas activas</option><option value="or" ${rule.operator === "or" ? "selected" : ""}>OR · al menos una activa</option><option value="xor" ${rule.operator === "xor" ? "selected" : ""}>XOR · cantidad impar activa</option></select>${branches.length ? '<small>Las ramas paralelas usan AND en la serie y OR entre ramas.</small>' : ""}</label>
         <label class="field"><span>Entrada BOOL B</span><select data-plc-boolean-field="input_b_component" data-plc-boolean-index="${index}">${inputB.map(item => `<option value="${escapeHtml(item.name)}" ${rule.input_b_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
         <label class="field"><span><input type="checkbox" data-plc-boolean-field="input_b_negated" data-plc-boolean-index="${index}" ${rule.input_b_negated ? "checked" : ""}> Contacto normalmente cerrado</span></label>
+        ${extras.map((contact, extraIndex) => { const used = new Set([rule.input_a_component, rule.input_b_component, ...extras.filter((_, otherIndex) => otherIndex !== extraIndex).map(item => item.component)]); return `<label class="field"><span>Contacto BOOL ${extraIndex + 3}</span><select data-plc-boolean-extra-field="component" data-plc-boolean-index="${index}" data-plc-boolean-extra-index="${extraIndex}">${booleanInputs.filter(item => item.name === contact.component || !used.has(item.name)).map(item => `<option value="${escapeHtml(item.name)}" ${contact.component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label><label class="field"><span><input type="checkbox" data-plc-boolean-extra-field="negated" data-plc-boolean-index="${index}" data-plc-boolean-extra-index="${extraIndex}" ${contact.negated ? "checked" : ""}> Contacto normalmente cerrado</span><button type="button" class="tiny-button" data-plc-boolean-contact-remove="${extraIndex}" data-plc-boolean-index="${index}">Quitar contacto</button></label>`; }).join("")}
+        ${branches.map((branch, branchIndex) => `<div class="inspector-section"><div class="inspector-section-title"><strong>Rama paralela ${branchIndex + 1}</strong><button type="button" class="tiny-button" data-plc-boolean-branch-remove="${branchIndex}" data-plc-boolean-index="${index}">Quitar rama</button></div>${branch.contacts.map((contact, contactIndex) => { const used = new Set(branch.contacts.filter((_, otherIndex) => otherIndex !== contactIndex).map(item => item.component)); return `<div class="field-grid"><label class="field"><span>Contacto ${contactIndex + 1}</span><select data-plc-boolean-branch-contact-field="component" data-plc-boolean-index="${index}" data-plc-boolean-branch-index="${branchIndex}" data-plc-boolean-branch-contact-index="${contactIndex}">${booleanInputs.filter(item => item.name === contact.component || !used.has(item.name)).map(item => `<option value="${escapeHtml(item.name)}" ${contact.component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label><label class="field"><span><input type="checkbox" data-plc-boolean-branch-contact-field="negated" data-plc-boolean-index="${index}" data-plc-boolean-branch-index="${branchIndex}" data-plc-boolean-branch-contact-index="${contactIndex}" ${contact.negated ? "checked" : ""}> Contacto normalmente cerrado</span><button type="button" class="tiny-button" data-plc-boolean-branch-contact-remove="${contactIndex}" data-plc-boolean-index="${index}" data-plc-boolean-branch-index="${branchIndex}" ${branch.contacts.length <= 1 ? "disabled" : ""}>Quitar contacto</button></label></div>`; }).join("")}<button type="button" class="tiny-button" data-plc-boolean-branch-contact-add data-plc-boolean-index="${index}" data-plc-boolean-branch-index="${branchIndex}" ${branch.contacts.length >= 8 || booleanInputs.length <= branch.contacts.length ? "disabled" : ""}>Añadir contacto a rama</button></div>`).join("")}
         <label class="field"><span>Salida BOOL</span><select data-plc-boolean-field="output_component" data-plc-boolean-index="${index}">${this.plcLogicOutputCandidates(rule.output_component).map(item => `<option value="${escapeHtml(item.name)}" ${rule.output_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
       </div></article>`; }).join("") || '<p class="section-help">No hay bloques de lógica BOOL.</p>'}</section>
-      <section class="inspector-section"><div class="inspector-section-title"><strong>Temporizadores TON / TOF</strong><button type="button" class="tiny-button" data-plc-timer-add ${!this.plcTimerCandidates("input").length || !this.plcTimerCandidates("output").length ? "disabled" : ""}>Añadir temporizador</button></div>
-      <p class="section-help">TON activa la salida tras mantener la entrada; TOF mantiene la salida durante el retardo al desactivarse.</p>
+      <section class="inspector-section"><div class="inspector-section-title"><strong>Temporizadores TON / TOF / TP</strong><button type="button" class="tiny-button" data-plc-timer-add ${!this.plcTimerCandidates("input").length || !this.plcTimerCandidates("output").length ? "disabled" : ""}>Añadir temporizador</button></div>
+      <p class="section-help">TON retrasa la activación; TOF mantiene la salida tras desactivar la entrada; TP genera un pulso de duración fija al detectar un flanco ascendente.</p>
       ${timers.map((timer, index) => { const timerInputs = this.plcTimerCandidates("input"); const timerOutputs = this.plcTimerCandidates("output", timer.output_component); return `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(timer.name)}</strong><button class="remove-component" type="button" data-plc-timer-remove="${index}" aria-label="Eliminar temporizador ${index + 1}">×</button></header><div class="component-card-body field-grid">
         <label class="field"><span>Nombre</span><input type="text" value="${escapeHtml(timer.name)}" data-plc-timer-field="name" data-plc-timer-index="${index}" /></label>
         <label class="field"><span>Entrada BOOL</span><select data-plc-timer-field="input_component" data-plc-timer-index="${index}">${timerInputs.map(item => `<option value="${escapeHtml(item.name)}" ${timer.input_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
         <label class="field"><span>Salida BOOL</span><select data-plc-timer-field="output_component" data-plc-timer-index="${index}">${timerOutputs.map(item => `<option value="${escapeHtml(item.name)}" ${timer.output_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
-        <label class="field"><span>Modo</span><select data-plc-timer-field="mode" data-plc-timer-index="${index}"><option value="ton" ${timer.mode !== "tof" ? "selected" : ""}>TON · retardo al activar</option><option value="tof" ${timer.mode === "tof" ? "selected" : ""}>TOF · retardo al desactivar</option></select></label>
+        <label class="field"><span>Modo</span><select data-plc-timer-field="mode" data-plc-timer-index="${index}"><option value="ton" ${timer.mode === "ton" || !timer.mode ? "selected" : ""}>TON · retardo al activar</option><option value="tof" ${timer.mode === "tof" ? "selected" : ""}>TOF · retardo al desactivar</option><option value="tp" ${timer.mode === "tp" ? "selected" : ""}>TP · pulso al flanco ascendente</option></select></label>
         <label class="field"><span>Retardo (ms)</span><input type="number" min="10" max="3600000" step="10" value="${escapeHtml(timer.preset_ms)}" data-plc-timer-field="preset_ms" data-plc-timer-index="${index}" /></label>
       </div></article>`; }).join("") || '<p class="section-help">No hay temporizadores configurados.</p>'}</section>
-      <section class="inspector-section"><div class="inspector-section-title"><strong>Memorias SR (reset prioritario)</strong><button type="button" class="tiny-button" data-plc-latch-add ${booleanInputs.length < 2 || !this.plcLogicOutputCandidates().length ? "disabled" : ""}>Añadir SR</button></div>
-      <p class="section-help">El SET activa y mantiene la salida; RESET la desactiva. Si ambas entradas están activas en el mismo scan, prevalece RESET.</p>
-      ${latches.map((latch, index) => { const resetInputs = booleanInputs.filter(item => item.name !== latch.set_component); const outputOptions = this.plcLogicOutputCandidates(latch.output_component); return `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(latch.name)}</strong><button class="remove-component" type="button" data-plc-latch-remove="${index}" aria-label="Eliminar memoria SR ${index + 1}">×</button></header><div class="component-card-body field-grid">
+      <section class="inspector-section"><div class="inspector-section-title"><strong>Detectores de flanco IEC</strong><button type="button" class="tiny-button" data-plc-edge-trigger-add ${!booleanInputs.length || !this.plcLogicOutputCandidates().length ? "disabled" : ""}>Añadir detector</button></div>
+      <p class="section-help">R_TRIG emite TRUE durante un scan al pasar de FALSE a TRUE; F_TRIG lo hace al pasar de TRUE a FALSE. La salida vuelve a FALSE en el scan siguiente.</p>
+      ${edgeTriggers.map((trigger, index) => `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(trigger.name)} · ${trigger.mode === "f_trig" ? "F_TRIG" : "R_TRIG"}</strong><button class="remove-component" type="button" data-plc-edge-trigger-remove="${index}" aria-label="Eliminar detector de flanco ${index + 1}">×</button></header><div class="component-card-body field-grid">
+        <label class="field"><span>Nombre</span><input type="text" maxlength="80" value="${escapeHtml(trigger.name)}" data-plc-edge-trigger-field="name" data-plc-edge-trigger-index="${index}" /></label>
+        <label class="field"><span>Entrada BOOL</span><select data-plc-edge-trigger-field="input_component" data-plc-edge-trigger-index="${index}">${booleanInputs.map(item => `<option value="${escapeHtml(item.name)}" ${trigger.input_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
+        <label class="field"><span>Salida BOOL</span><select data-plc-edge-trigger-field="output_component" data-plc-edge-trigger-index="${index}">${this.plcLogicOutputCandidates(trigger.output_component).map(item => `<option value="${escapeHtml(item.name)}" ${trigger.output_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
+        <label class="field"><span>Tipo</span><select data-plc-edge-trigger-field="mode" data-plc-edge-trigger-index="${index}"><option value="r_trig" ${trigger.mode !== "f_trig" ? "selected" : ""}>R_TRIG · flanco ascendente</option><option value="f_trig" ${trigger.mode === "f_trig" ? "selected" : ""}>F_TRIG · flanco descendente</option></select></label>
+      </div></article>`).join("") || '<p class="section-help">No hay detectores configurados.</p>'}</section>
+      <section class="inspector-section"><div class="inspector-section-title"><strong>Memorias biestables SR / RS</strong><button type="button" class="tiny-button" data-plc-latch-add ${booleanInputs.length < 2 || !this.plcLogicOutputCandidates().length ? "disabled" : ""}>Añadir memoria</button></div>
+      <p class="section-help">SR da prioridad a SET; RS da prioridad a RESET cuando ambas entradas están activas en el mismo scan. Si solo una está activa, aplica esa orden; sin órdenes, conserva su estado.</p>
+      ${latches.map((latch, index) => { const resetInputs = booleanInputs.filter(item => item.name !== latch.set_component); const outputOptions = this.plcLogicOutputCandidates(latch.output_component); const priority = latch.priority === "set" ? "set" : "reset"; const type = priority === "set" ? "SR" : "RS"; return `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(latch.name)} · ${type}</strong><button class="remove-component" type="button" data-plc-latch-remove="${index}" aria-label="Eliminar memoria ${type} ${index + 1}">×</button></header><div class="component-card-body field-grid">
         <label class="field"><span>Nombre</span><input type="text" maxlength="80" value="${escapeHtml(latch.name)}" data-plc-latch-field="name" data-plc-latch-index="${index}" /></label>
         <label class="field"><span>Entrada SET</span><select data-plc-latch-field="set_component" data-plc-latch-index="${index}">${booleanInputs.map(item => `<option value="${escapeHtml(item.name)}" ${latch.set_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
         <label class="field"><span>Entrada RESET</span><select data-plc-latch-field="reset_component" data-plc-latch-index="${index}">${resetInputs.map(item => `<option value="${escapeHtml(item.name)}" ${latch.reset_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
+        <label class="field"><span>Prioridad con SET y RESET simultáneos</span><select data-plc-latch-field="priority" data-plc-latch-index="${index}"><option value="set" ${priority === "set" ? "selected" : ""}>SR · prioridad SET</option><option value="reset" ${priority === "reset" ? "selected" : ""}>RS · prioridad RESET</option></select></label>
         <label class="field"><span>Salida BOOL</span><select data-plc-latch-field="output_component" data-plc-latch-index="${index}">${outputOptions.map(item => `<option value="${escapeHtml(item.name)}" ${latch.output_component === item.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select></label>
-      </div></article>`; }).join("") || '<p class="section-help">No hay memorias SR configuradas.</p>'}</section>
+      </div></article>`; }).join("") || '<p class="section-help">No hay memorias configuradas.</p>'}</section>
       <section class="inspector-section"><div class="inspector-section-title"><strong>Contadores CTU</strong><button type="button" class="tiny-button" data-plc-counter-add ${booleanInputs.length < 2 || !this.plcLogicOutputCandidates().length ? "disabled" : ""}>Añadir CTU</button></div>
       <p class="section-help">Cuenta flancos ascendentes de la entrada. RESET tiene prioridad; DONE se activa al alcanzar el preset. El contador se reinicia al recrear el PLC.</p>
       ${counters.map((counter, index) => { const countInputs = booleanInputs.filter(item => item.name !== counter.reset_component); const resetInputs = booleanInputs.filter(item => item.name !== counter.count_component); const outputOptions = this.plcLogicOutputCandidates(counter.output_component); return `<article class="component-card"><header class="component-card-header"><strong>${escapeHtml(counter.name)}</strong><button class="remove-component" type="button" data-plc-counter-remove="${index}" aria-label="Eliminar contador CTU ${index + 1}">×</button></header><div class="component-card-body field-grid">
@@ -906,6 +1040,7 @@ export class Inspector {
     const missing = !runtime || status === "missing";
     const stopped = ["exited", "created", "stopped", "missing"].includes(status);
     const paused = status === "paused";
+    const destroyable = active && !missing && this.data.device_type !== "ethernet-switch";
     return `<div class="inspector-section-title"><strong>Runtime del nodo</strong><span>${escapeHtml(status)}</span></div>
       ${runtime?.health_status ? `<small class="node-health-status">Healthcheck: ${escapeHtml(runtime.health_status)}</small>` : ""}
       ${runtime?.health_error || runtime?.runtime_error ? `<p class="node-runtime-error" role="status">${escapeHtml(runtime.health_error || runtime.runtime_error)}</p>` : ""}
@@ -914,7 +1049,8 @@ export class Inspector {
       <button type="button" class="tiny-button" data-node-action="stop" ${!active || stopped ? "disabled" : ""}>Detener</button>
       <button type="button" class="tiny-button" data-node-action="restart" ${!active || stopped ? "disabled" : ""}>Reiniciar</button>
       <button type="button" class="tiny-button" data-node-action="pause" ${!active || stopped || paused ? "disabled" : ""}>Pausar</button>
-      <button type="button" class="tiny-button" data-node-action="resume" ${!active || !paused ? "disabled" : ""}>Reanudar</button></div>`;
+      <button type="button" class="tiny-button" data-node-action="resume" ${!active || !paused ? "disabled" : ""}>Reanudar</button>
+      ${destroyable ? `<button type="button" class="tiny-button button-danger" data-node-action="destroy" title="Elimina el runtime del nodo; conserva su configuración">Destruir runtime</button>` : ""}</div>`;
   }
 
   renderTargets() {
@@ -1004,7 +1140,7 @@ export class Inspector {
           <div class="inspector-section-title"><strong>${title}</strong><div class="component-actions">${addButtons}</div></div>
           ${this.data.device_type === "modbus-tcp" ? (isRtu ? '<p class="section-help">RTU conserva las tramas y CRC sobre un pseudo-terminal 8N1. El túnel raw TCP no añade MBAP; los clientes usan socket://. Baudios son nominales; no se simula la señal eléctrica, paridad distinta de N ni RS-485 multi-drop.</p>' : '<p class="section-help">El retardo se aplica a cada petición. El modo de fallo sustituye toda respuesta normal por una excepción del dispositivo o cierra la conexión. Útil para probar timeouts y recuperación del cliente.</p>') : ""}
           ${components || `<div class="empty-list">${this.data.device_type === 'plc-s7' ? "Añade sensores y actuadores independientes desde el catálogo. Al conectar sus puertos se crearán aquí los canales de E/S." : "Añade puntos Modbus con los controles de arriba."}</div>`}
-          <section class="inspector-section"><div class="component-actions"><button type="button" class="tiny-button" data-export-device-profile>Exportar perfil JSON</button><button type="button" class="tiny-button" data-import-device-profile>Importar perfil JSON</button><input type="file" accept="application/json,.json" data-device-profile-file hidden></div><p class="section-help">Incluye configuración y mapa de direcciones resuelto. No sustituye el archivo de configuración del fabricante.</p></section>
+          <section class="inspector-section"><div class="component-actions"><button type="button" class="tiny-button" data-export-device-profile>Exportar perfil JSON</button><button type="button" class="tiny-button" data-export-device-profile-csv>Exportar mapa CSV</button><button type="button" class="tiny-button" data-import-device-profile>Importar perfil JSON</button><input type="file" accept="application/json,.json" data-device-profile-file hidden></div><p class="section-help">El JSON conserva la configuración reimportable en Anvil; el CSV facilita cotejar las direcciones con la hoja del equipo. Ninguno genera un archivo del fabricante.</p></section>
         </section>` : `<p class="section-help">${escapeHtml({hmi: "Selecciona los dispositivos cuyas señales quieres consultar.", scada: "El contenedor adquiere datos por S7/Modbus y evalúa las reglas de alarma configuradas.", gateway: "Representación del gateway. Este nodo no enruta tráfico.", firewall: "Controla lecturas y escrituras de la API. Una lista vacía deniega todos los puertos. No filtra el tráfico directo entre contenedores.", "attacker-station": this.data.config.participant_access_enabled === true ? "Conectada únicamente a su red interna de zona. Los clientes Snap7 y PyModbus están disponibles dentro del contenedor; no se publica acceso en el host." : "Desconectada de las redes OT por defecto. Activa el acceso para conectarla únicamente a su red interna de zona.", "engineering-station": this.data.config.engineering_access_enabled === true ? "Conectada a la red interna de su zona; el acceso al terminal queda limitado a diseñador, instructor y administrador." : "Estación de ingeniería aislada por defecto. Activa el acceso para conectarla a su red interna y habilitar el terminal.", "ethernet-switch": `La zona Docker implementa la conmutación L2 real. Conecta cada equipo de la zona a este nodo; capacidad: ${Number(this.data.config.switch_port_capacity || 24)} puertos. No simula VLAN ni routing IP.`}[this.data.device_type])}</p>`}
         ${this.renderPlcLogic()}
         ${this.renderTargets()}
@@ -1042,6 +1178,9 @@ export class Inspector {
         return component.data_type === "REAL";
       }
       if (component.type === "io_channel" && field.path === "bit_offset") {
+        return component.data_type === "BOOL";
+      }
+      if (component.type === "remote_input" && field.path === "bit_offset") {
         return component.data_type === "BOOL";
       }
       if (["coil", "discrete_input"].includes(component.type) && ["min_value", "max_value", "unit"].includes(field.path)) {

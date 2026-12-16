@@ -443,6 +443,92 @@ class ProtocolTraceCollectorTests(unittest.TestCase):
             cursor = session.get(ScenarioProtocolTraceCursor, ("scenario-trace", "modbus-1"))
             self.assertEqual(cursor.dropped_events_seen, 3)
 
+    def test_queue_generation_change_is_audited_and_starts_a_fresh_id_namespace(self) -> None:
+        with Session(self.engine) as session:
+            session.add(ScenarioProtocolTraceCursor(
+                scenario_id="scenario-trace", node_id="modbus-1",
+                last_queue_id=41, last_queue_cursor=41,
+                queue_generation="a" * 32, dropped_events_seen=7,
+            ))
+            session.commit()
+        line = _line(
+            "2026-10-09T01:31:25.123456789Z",
+            "Modbus request source=172.30.1.55 unit_id=1 function=5 operation=write_coil space=coil address=2 count=1 result=ok",
+        )
+        with Session(self.engine) as session:
+            self.assertEqual(ingest_container_lines(
+                session, "scenario-trace", "modbus-1", [line],
+                queue_events=[{"id": 1, "line": line}],
+                queue_generation="b" * 32, queue_cursor=1, dropped_events=0,
+            ), 1)
+        with Session(self.engine) as session:
+            events = session.exec(select(ScenarioAuditEvent).order_by(ScenarioAuditEvent.id)).all()
+            self.assertEqual([event.event_type for event in events], [
+                "protocol.audit_queue_reinitialized", "protocol.modbus_operation",
+            ])
+            reset = json.loads(events[0].details_json)
+            self.assertEqual(reset["previous_cursor"], 41)
+            self.assertTrue(reset["possible_uncollected_events_lost"])
+            cursor = session.get(ScenarioProtocolTraceCursor, ("scenario-trace", "modbus-1"))
+            self.assertEqual(cursor.last_queue_id, 1)
+            self.assertEqual(cursor.last_queue_cursor, 1)
+            self.assertEqual(cursor.queue_generation, "b" * 32)
+            self.assertEqual(cursor.dropped_events_seen, 0)
+            self.assertTrue(verify_audit_integrity(session, "scenario-trace").valid)
+
+    def test_same_generation_cursor_regression_is_reported_once_without_replaying_ids(self) -> None:
+        with Session(self.engine) as session:
+            session.add(ScenarioProtocolTraceCursor(
+                scenario_id="scenario-trace", node_id="modbus-1",
+                last_queue_id=20, last_queue_cursor=20, queue_generation="c" * 32,
+            ))
+            session.commit()
+        line = _line(
+            "2026-10-09T01:31:26.123456789Z",
+            "Modbus request source=172.30.1.55 unit_id=1 function=5 operation=write_coil space=coil address=2 count=1 result=ok",
+        )
+        batch = [{"id": 3, "line": line}]
+        for _ in range(2):
+            with Session(self.engine) as session:
+                self.assertEqual(ingest_container_lines(
+                    session, "scenario-trace", "modbus-1", [line],
+                    queue_events=batch, queue_generation="c" * 32,
+                    queue_cursor=3, dropped_events=0,
+                ), 0)
+        with Session(self.engine) as session:
+            events = session.exec(select(ScenarioAuditEvent)).all()
+            self.assertEqual([event.event_type for event in events], [
+                "protocol.audit_queue_cursor_regressed",
+            ])
+            cursor = session.get(ScenarioProtocolTraceCursor, ("scenario-trace", "modbus-1"))
+            self.assertEqual(cursor.last_queue_id, 20)
+            self.assertEqual(cursor.last_queue_cursor, 3)
+
+    def test_legacy_backend_cursor_below_first_generation_is_reset_and_audited(self) -> None:
+        with Session(self.engine) as session:
+            session.add(ScenarioProtocolTraceCursor(
+                scenario_id="scenario-trace", node_id="modbus-1", last_queue_id=18,
+            ))
+            session.commit()
+        line = _line(
+            "2026-10-09T01:31:27.123456789Z",
+            "Modbus request source=172.30.1.55 unit_id=1 function=5 operation=write_coil space=coil address=2 count=1 result=ok",
+        )
+        with Session(self.engine) as session:
+            self.assertEqual(ingest_container_lines(
+                session, "scenario-trace", "modbus-1", [line],
+                queue_events=[{"id": 1, "line": line}],
+                queue_generation="d" * 32, queue_cursor=1, dropped_events=0,
+            ), 1)
+        with Session(self.engine) as session:
+            events = session.exec(select(ScenarioAuditEvent).order_by(ScenarioAuditEvent.id)).all()
+            self.assertEqual([event.event_type for event in events], [
+                "protocol.audit_queue_reinitialized", "protocol.modbus_operation",
+            ])
+            reset = json.loads(events[0].details_json)
+            self.assertIsNone(reset["previous_generation"])
+            self.assertEqual(reset["previous_cursor"], 18)
+
     def test_rtu_queue_events_are_collected_and_acknowledged(self) -> None:
         with Session(self.engine) as session:
             scenario = session.get(ScenarioRecord, "scenario-trace")

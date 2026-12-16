@@ -26,12 +26,32 @@ from pymodbus.pdu import ExceptionResponse
 from pymodbus.framer import FramerType
 from pymodbus.server import ModbusSerialServer, ModbusTcpServer
 from pymodbus.server.requesthandler import ServerRequestHandler
+from pymodbus.pdu.device import ModbusDeviceIdentification
 
 from modbus_schema import ModbusConfig
 from timing import DeterministicJitter
 
 
 LOGGER = logging.getLogger("anvil.modbus")
+
+
+def configure_device_identity() -> None:
+    """Expose truthful, static Anvil identity via Modbus FC 43/14."""
+    identity = ModbusDeviceIdentification(info={
+        0: "Anvil",
+        1: "ANVIL-MODBUS",
+        2: "1.0",
+        3: "https://github.com/marcosfnmr/Anvil",
+        4: "Anvil Modbus Simulator",
+        5: "Modbus TCP/RTU Simulator",
+        6: "Anvil OT Scenario",
+    })
+    # PyModbus's ReadDeviceInformationRequest reads from this server-wide
+    # control block; its supported protocol implementation already dispatches
+    # FC 43 / MEI 14 for both TCP and RTU.
+    from pymodbus.pdu.mei_message import _MCB
+
+    _MCB.Identity.update(identity.stat_data)
 
 
 class BehaviorRequestHandler(ServerRequestHandler):
@@ -54,9 +74,14 @@ class BehaviorRequestHandler(ServerRequestHandler):
                             and self.server.fault_rng.random() < self.server.fault_probability)
             if inject_fault and self.server.fault_mode == "disconnect":
                 summary = _request_summary(request, address, self._peer_address())
-                LOGGER.info("Modbus request %s result=disconnect", summary)
-                self._record_audit(request, address, summary, "disconnect")
-                if self.transport:
+                serial = isinstance(getattr(self, "server", None), ModbusSerialServer)
+                result = "timeout" if serial else "disconnect"
+                LOGGER.info("Modbus request %s result=%s", summary, result)
+                self._record_audit(request, address, summary, result)
+                # A serial device cannot close the physical client's TCP
+                # tunnel to model a single lost RTU response. Suppress only
+                # this response and keep the virtual serial port available.
+                if not serial and self.transport:
                     self.transport.close()
                 return
             if inject_fault and self.server.fault_mode == "device_failure":
@@ -116,7 +141,7 @@ def _request_summary(request, address, source_fallback=None) -> str:
         1: "read_coils", 2: "read_discrete_inputs", 3: "read_holding_registers",
         4: "read_input_registers", 5: "write_coil", 6: "write_holding_register",
         15: "write_coils", 16: "write_holding_registers", 22: "mask_write_register",
-        23: "read_write_registers",
+        23: "read_write_registers", 43: "read_device_information",
     }.get(function_code, "function")
     space = {
         1: "coil", 2: "discrete_input", 3: "holding_register", 4: "input_register",
@@ -166,15 +191,20 @@ class BehaviorModbusTcpServer(ModbusTcpServer):
 
 
 class BehaviorModbusSerialServer(ModbusSerialServer):
-    """Attach the same value-free audit handler to the virtual RTU bus."""
+    """Attach behavior and value-free audits to the virtual RTU bus."""
 
-    def __init__(self, *args, protocol_audit_queue: ProtocolAuditQueue | None = None, **kwargs):
+    def __init__(self, *args, response_delay_ms: int = 0, response_jitter_ms: int = 0,
+                 response_jitter_distribution: str = "deterministic", response_jitter_seed: int = 0,
+                 fault_mode: str = "none", fault_probability: float = 1.0, fault_seed: int = 0,
+                 protocol_audit_queue: ProtocolAuditQueue | None = None, **kwargs):
         self.protocol_audit_queue = protocol_audit_queue
-        self.response_delay_ms = 0
-        self.response_jitter = DeterministicJitter(0, seed=0)
-        self.fault_mode = "none"
-        self.fault_probability = 0.0
-        self.fault_rng = random.Random(0)
+        self.response_delay_ms = response_delay_ms
+        self.response_jitter = DeterministicJitter(
+            response_jitter_ms, seed=response_jitter_seed, distribution=response_jitter_distribution
+        )
+        self.fault_mode = fault_mode
+        self.fault_probability = fault_probability
+        self.fault_rng = random.Random(fault_seed)
         super().__init__(*args, **kwargs)
 
     def callback_new_connection(self):
@@ -302,6 +332,13 @@ async def serve_rtu(context: ModbusServerContext, config: ModbusConfig,
         parity=config.parity,
         stopbits=config.stopbits,
         timeout=1,
+        response_delay_ms=config.response_delay_ms,
+        response_jitter_ms=config.response_jitter_ms,
+        response_jitter_distribution=config.response_jitter_distribution,
+        response_jitter_seed=config.response_jitter_seed,
+        fault_mode=config.fault_mode,
+        fault_probability=config.fault_probability,
+        fault_seed=config.fault_seed,
         protocol_audit_queue=protocol_audit_queue,
         trace_packet=lambda sending, data: (LOGGER.debug("RTU %s %s", "tx" if sending else "rx", data.hex()), data)[1],
     )
@@ -366,6 +403,7 @@ def main() -> int:
                 "RTU raw serial tunnel" if config.transport == "rtu" else "TCP",
                 config.unit_id, config.port, len(config.points))
     context = create_context(config)
+    configure_device_identity()
     raw_config = json.loads(os.environ["MODBUS_CONFIG"])
     wiring = raw_config.get("field_bridge")
     if wiring:

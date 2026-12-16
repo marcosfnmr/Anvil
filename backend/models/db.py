@@ -18,7 +18,7 @@ from models.revision import ScenarioRevision  # noqa: F401 — register table me
 from models.exercise import ExerciseRun  # noqa: F401 — register exercise metadata before create_all.
 from models.auth import AuthRateLimitAttempt, PlatformUser, PlatformSession, ScenarioMembership, TerminalSessionLease  # noqa: F401 — register account and terminal lease metadata.
 from models.template import SharedComponentPreset, SharedComponentPresetRevision, SharedScenarioTemplate, SharedScenarioTemplateRevision  # noqa: F401 — register shared catalog metadata.
-from models.scada import ScenarioScadaAlarmPending, ScenarioScadaAlarmState, ScenarioScadaSample  # noqa: F401 — register durable SCADA history and alarm state.
+from models.scada import ScenarioScadaAlarmPending, ScenarioScadaAlarmState, ScenarioScadaHistoryStatus, ScenarioScadaSample  # noqa: F401 — register durable SCADA history and alarm state.
 from models.hmi import ScenarioHmiAlarmState, ScenarioHmiAlarmTransition  # noqa: F401 — register durable HMI alarms and transitions.
 from models.scenario import ScenarioNodeOperation, ScenarioOperationLease, ScenarioRecord  # noqa: F401 — register scenario tables before account FKs.
 
@@ -76,6 +76,17 @@ def create_db_and_tables(database_engine=engine) -> None:
         if "last_queue_id" not in protocol_cursor_columns:
             connection.execute(text(
                 "ALTER TABLE scenario_protocol_trace_cursors ADD COLUMN last_queue_id INTEGER NOT NULL DEFAULT 0"
+            ))
+        if "queue_generation" not in protocol_cursor_columns:
+            connection.execute(text(
+                "ALTER TABLE scenario_protocol_trace_cursors ADD COLUMN queue_generation VARCHAR(32) NOT NULL DEFAULT ''"
+            ))
+        if "last_queue_cursor" not in protocol_cursor_columns:
+            connection.execute(text(
+                "ALTER TABLE scenario_protocol_trace_cursors ADD COLUMN last_queue_cursor INTEGER NOT NULL DEFAULT 0"
+            ))
+            connection.execute(text(
+                "UPDATE scenario_protocol_trace_cursors SET last_queue_cursor=last_queue_id"
             ))
     node_operation_columns = {
         column["name"] for column in inspect(database_engine).get_columns("scenario_node_operations")
@@ -190,6 +201,9 @@ def create_db_and_tables(database_engine=engine) -> None:
         if name not in columns:
             with database_engine.begin() as connection:
                 connection.execute(text(f"ALTER TABLE scenarios ADD COLUMN {name} TEXT NOT NULL DEFAULT '[]'"))
+    if "field_runtime_json" not in columns:
+        with database_engine.begin() as connection:
+            connection.execute(text("ALTER TABLE scenarios ADD COLUMN field_runtime_json TEXT NOT NULL DEFAULT '{}'"))
     if "owner_user_id" not in columns:
         with database_engine.begin() as connection:
             connection.execute(text("ALTER TABLE scenarios ADD COLUMN owner_user_id VARCHAR"))

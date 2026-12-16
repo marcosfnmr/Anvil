@@ -15,18 +15,30 @@ async function request(path, options = {}) {
     : await response.text();
   if (!response.ok) {
     const detail = payload?.detail;
-    const message = Array.isArray(detail)
-      ? detail.map((item) => {
-        const location = Array.isArray(item?.loc)
-          ? item.loc.filter((part, index) => !(index === 0 && ["body", "query", "path", "header", "cookie"].includes(part)))
-            .reduce((path, part) => typeof part === "number"
-              ? `${path}[${part}]`
-              : path ? `${path}.${part}` : String(part), "")
-          : "";
-        const reason = item?.msg || "Valor no válido";
-        return location ? `${location}: ${reason}` : reason;
-      }).join(" · ")
-      : detail || payload || `Error HTTP ${response.status}`;
+    const formatIssue = (item) => {
+      let location = "";
+      if (Array.isArray(item?.loc)) {
+        location = item.loc.filter((part, index) => !(index === 0 && ["body", "query", "path", "header", "cookie"].includes(part)))
+          .reduce((path, part) => typeof part === "number"
+            ? `${path}[${part}]`
+            : path ? `${path}.${part}` : String(part), "");
+      } else {
+        for (const part of String(item?.path || "").split(".")) {
+          location += /^\d+$/.test(part) ? `[${part}]` : `${location ? "." : ""}${part}`;
+        }
+      }
+      const reason = item?.msg || item?.message || "Valor no válido";
+      return location ? `${location}: ${reason}` : reason;
+    };
+    let message;
+    if (Array.isArray(detail)) {
+      message = detail.map(formatIssue).join(" · ");
+    } else if (detail && typeof detail === "object") {
+      const issues = Array.isArray(detail.errors) ? detail.errors.map(formatIssue).join(" · ") : "";
+      message = issues || detail.message || JSON.stringify(detail);
+    } else {
+      message = detail || payload || `Error HTTP ${response.status}`;
+    }
     throw new Error(message);
   }
   return payload;
@@ -63,6 +75,7 @@ export const scenarioApi = {
     request(`/scenarios/${scenarioId}/field-migration-copy`, { method: "POST", body: JSON.stringify({ name }) }),
   exportScenario: (scenarioId) => request(`/scenarios/${scenarioId}/export`),
   exportDeviceProfile: (scenarioId, nodeId) => request(`/scenarios/${scenarioId}/devices/${encodeURIComponent(nodeId)}/profile`),
+  exportDeviceProfileCsv: (scenarioId, nodeId) => request(`/scenarios/${scenarioId}/devices/${encodeURIComponent(nodeId)}/profile.csv`),
   importDeviceProfile: (scenarioId, payload) => request(`/scenarios/${scenarioId}/devices/import`, { method: "POST", body: JSON.stringify(payload) }),
   update: (scenarioId, payload) =>
     request(`/scenarios/${scenarioId}`, {

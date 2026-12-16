@@ -36,11 +36,14 @@ def choose_subnet(client: docker.DockerClient) -> ipaddress.IPv4Network:
                 occupied.append(ipaddress.ip_network(config["Subnet"]))
             except (KeyError, ValueError):
                 continue
-    for octet in range(160, 250):
-        candidate = ipaddress.ip_network(f"172.29.{octet}.0/24")
-        if not any(candidate.overlaps(item) for item in occupied):
-            return candidate
-    raise RuntimeError("No free subnet is available in 172.29.160.0/24–172.29.249.0/24")
+    # Avoid relying on a narrow Docker pool: long-lived dev daemons can occupy
+    # every subnet in that range before this isolated smoke is started.
+    for second_octet in range(256):
+        for third_octet in range(256):
+            candidate = ipaddress.ip_network(f"10.{second_octet}.{third_octet}.0/24")
+            if not any(candidate.overlaps(item) for item in occupied):
+                return candidate
+    raise RuntimeError("No free /24 Docker subnet is available in 10.0.0.0/8")
 
 
 def main() -> int:

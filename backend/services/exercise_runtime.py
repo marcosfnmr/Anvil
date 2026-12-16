@@ -40,6 +40,29 @@ from services.scenario_leases import (
 
 _EXERCISE_LOCK = RLock()
 
+_FIELD_OBJECTIVE_PROPERTIES = {
+    "tank": {"value", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm",
+             "temperature_c", "overflow_liters", "overflow_lpm"},
+    "analog_sensor": {"value", "fault"},
+    "digital_input": {"state", "fault"}, "alarm": {"state", "fault"},
+    "valve": {"state", "flow", "pressure_kpa", "pressure_in_kpa",
+              "pressure_drop_kpa", "fault"},
+    "motor": {"state", "flow", "pressure_kpa", "pressure_in_kpa",
+              "pressure_drop_kpa", "fault"},
+    "pump": {"state", "flow", "pressure_kpa", "pressure_in_kpa",
+             "pressure_drop_kpa", "fault"},
+    "heater": {"state", "heat_kw", "fault"},
+    "proportional_valve": {"command", "opening_pct", "flow", "pressure_kpa",
+                            "pressure_in_kpa", "pressure_drop_kpa", "fault"},
+    "variable_speed_drive": {"command", "speed_pct", "flow", "pressure_kpa",
+                              "pressure_in_kpa", "pressure_drop_kpa", "fault"},
+    "pipe": {"flow", "process_in", "process_out", "pressure_kpa",
+             "pressure_in_kpa", "pressure_drop_kpa"},
+    "flow_splitter": {"process_in", "process_out_a", "process_out_b", "pressure_kpa"},
+    "flow_mixer": {"process_in_a", "process_in_b", "flow", "pressure_kpa"},
+    "reactor": {"process_in", "process_out", "concentration_mg_l"},
+}
+
 
 def _serialized(function):
     @wraps(function)
@@ -225,6 +248,25 @@ def run_due_exercises(session: Session, manager: Any, *, now: datetime | None = 
         definition = ExerciseDefinition.model_validate_json(run.definition_json)
         elapsed = max(0.0, (current - _aware(run.started_at)).total_seconds()
                       - max(0.0, run.paused_duration_seconds or 0.0))
+        try:
+            _expire_due_modbus_interceptions(session, manager, run, elapsed)
+            _expire_due_network_route_interruptions(session, manager, run, scenario, elapsed)
+            _restore_active_modbus_interceptions(session, manager, scenario_id=run.scenario_id,
+                                                 run=run, definition=definition)
+        except Exception as error:
+            _finish(run, "failed", current)
+            run.event_results_json = _append_json(run.event_results_json, {
+                "kind": "runtime", "status": "failed",
+                "error": f"Modbus interception recovery failed: {str(error)[:400]}",
+            })
+            _clear_active_modbus_interceptions(session, run.scenario_id, run, manager=manager, strict=False)
+            session.add(run)
+            session.commit()
+            record_audit_event(session, run.scenario_id, "exercise.failed", {
+                "exercise_id": run.id, "reason": "modbus_interception_recovery_failed",
+            })
+            processed += 1
+            continue
         event_deferred = False
         while run.next_event_index < len(definition.events):
             violation = _first_fail_fast_audit_violation(
@@ -244,6 +286,35 @@ def run_due_exercises(session: Session, manager: Any, *, now: datetime | None = 
                 break
             event = definition.events[run.next_event_index]
             if event.at_seconds > elapsed:
+                break
+            # A forbidden process condition must stop the exercise before a
+            # due timeline action can change the observation or trigger more
+            # actions in the same scheduler tick.
+            fail_fast_process_enabled = any(
+                item.kind in {"point_value", "field_value", "field_trend", "field_sequence"}
+                and item.fail_fast
+                for item in definition.objectives
+            )
+            if fail_fast_process_enabled:
+                progress_cache = _sample_timed_objectives(
+                    session, manager, scenario, definition, run, current,
+                )
+                process_violation = _first_fail_fast_process_violation(
+                    session, manager, scenario, definition, run, current, progress_cache,
+                )
+            else:
+                process_violation = None
+            if process_violation is not None:
+                _finish_forbidden_process_violation(run, definition, process_violation, current)
+                _clear_active_modbus_interceptions(session, run.scenario_id, run, manager=manager, strict=False)
+                session.add(run)
+                session.commit()
+                record_audit_event(session, run.scenario_id, "exercise.failed", {
+                    "exercise_id": run.id, "reason": "forbidden_process_condition",
+                    "objective_id": process_violation["objective_id"],
+                    "kind": process_violation["kind"],
+                })
+                processed += 1
                 break
             lease_engine = session.get_bind()
             lease_owner = make_operation_owner_id()
@@ -300,9 +371,29 @@ def run_due_exercises(session: Session, manager: Any, *, now: datetime | None = 
                 processed += 1
         if run.status == "running":
             try:
-                _sample_timed_objectives(session, manager, scenario, definition, run, current)
+                progress_cache = _sample_timed_objectives(session, manager, scenario, definition, run, current)
                 _detect_protocol_write_policy_violations(
                     session, scenario, definition, run,
+                )
+                process_violation = _first_fail_fast_process_violation(
+                    session, manager, scenario, definition, run, current, progress_cache,
+                )
+                if process_violation is not None:
+                    _finish_forbidden_process_violation(run, definition, process_violation, current)
+                    _clear_active_modbus_interceptions(session, run.scenario_id, run, manager=manager, strict=False)
+                    session.add(run)
+                    session.commit()
+                    record_audit_event(session, run.scenario_id, "exercise.failed", {
+                        "exercise_id": run.id, "reason": "forbidden_process_condition",
+                        "objective_id": process_violation["objective_id"],
+                        "kind": process_violation["kind"],
+                    })
+                    processed += 1
+                    continue
+                # Keep forbidden-condition observations while the run is waiting
+                # for sustained objectives, even after its final timeline event.
+                _update_progressive_objectives(
+                    session, manager, scenario, definition, run, current, cache=progress_cache,
                 )
             except Exception as error:
                 run.event_results_json = _append_json(run.event_results_json, {
@@ -317,7 +408,9 @@ def run_due_exercises(session: Session, manager: Any, *, now: datetime | None = 
                 })
                 processed += 1
                 continue
-        if run.status != "running" or run.next_event_index < len(definition.events):
+        if (run.status != "running" or run.next_event_index < len(definition.events)
+                or _has_active_duration_interception(run, elapsed)
+                or _has_active_duration_route_interruption(run, elapsed)):
             continue
         try:
             if any(isinstance(item, AuditEventObjective)
@@ -355,7 +448,9 @@ def run_due_exercises(session: Session, manager: Any, *, now: datetime | None = 
             processed += 1
             continue
         if any(item.get("waiting_duration") for item in outcomes):
+            outcomes = _mark_progressive_objectives(outcomes, definition)
             run.objective_results_json = json.dumps(outcomes, ensure_ascii=False, separators=(",", ":"))
+            run.score = _progressive_score(definition, outcomes)
             session.add(run)
             session.commit()
             processed += 1
@@ -392,6 +487,49 @@ def _first_fail_fast_audit_violation(session: Session, scenario: ScenarioRecord,
                for event in session.exec(query).all()):
             return objective
     return None
+
+
+def _first_fail_fast_process_violation(session: Session, manager: Any, scenario: ScenarioRecord,
+                                       definition: ExerciseDefinition, run: ExerciseRun,
+                                       now: datetime, cache: dict[tuple[Any, ...], Any]) -> dict[str, Any] | None:
+    """Return the first forbidden process threshold observed in this scheduler sample."""
+    tracking = json.loads(run.objective_tracking_json or "{}")
+    for objective in definition.objectives:
+        if objective.kind not in {"point_value", "field_value", "field_trend", "field_sequence"} or not objective.fail_fast:
+            continue
+        outcome = _evaluate_objective(
+            session, manager, scenario, objective.model_dump(mode="json"), run.started_at,
+            now=now, tracking=tracking, cache=cache,
+        )
+        if outcome.get("condition_met") is True:
+            return outcome
+    return None
+
+
+def _finish_forbidden_process_violation(run: ExerciseRun, definition: ExerciseDefinition,
+                                        violation: dict[str, Any], now: datetime) -> None:
+    results = []
+    for item in definition.objectives:
+        if item.objective_id == violation["objective_id"]:
+            results.append({**violation, "passed": False, "terminated_run": True})
+        else:
+            results.append({
+                "objective_id": item.objective_id,
+                "description": item.description,
+                "weight": item.weight,
+                "kind": item.kind,
+                "passed": False,
+                "status": "not_evaluated",
+                "reason": "Exercise terminated after a forbidden process condition",
+            })
+    run.objective_results_json = json.dumps(results, ensure_ascii=False, separators=(",", ":"))
+    run.score = 0
+    run.passed = False
+    run.event_results_json = _append_json(run.event_results_json, {
+        "kind": "objective", "status": "failed", "reason": "forbidden_process_condition",
+        "objective_id": violation["objective_id"],
+    })
+    _finish(run, "failed", now)
 
 
 def _audit_details_match(details_json: str, expected: dict[str, Any]) -> bool:
@@ -579,7 +717,11 @@ def _apply_event(session: Session, manager: Any, scenario: ScenarioRecord, event
             "active_rules": result.get("active_rules", 0),
         }, actor="exercise-engine")
         return {"route_id": event["route_id"], "action": event["action"],
-                "active_rules": result.get("active_rules", 0)}
+                "active_rules": result.get("active_rules", 0),
+                **({"expires_at_seconds": event["at_seconds"] + event["duration_seconds"]}
+                   if event["action"] == "set" and event.get("duration_seconds") is not None else {}),
+                **({"runtime_identity": result["runtime_identity"]}
+                   if isinstance(result.get("runtime_identity"), dict) else {})}
     if event["kind"] == "field_control":
         from services.field_operations import field_operation
 
@@ -607,9 +749,12 @@ def _apply_event(session: Session, manager: Any, scenario: ScenarioRecord, event
         result = _journaled_node_lifecycle(session, manager, scenario_id, route_node_id, action, event)
         audit_type = "scenario.network_route_interrupted" if action == "stop" else "scenario.network_route_restored"
         record_audit_event(session, scenario_id, audit_type, {
-            "route_id": event["route_id"], "source": "exercise", "exercise_id": event.get("exercise_id"),
+            "route_id": event["route_id"], "source": event.get("source", "exercise"),
+            "exercise_id": event.get("exercise_id"),
         }, actor="exercise-engine")
-        return {"route_id": event["route_id"], "action": event["action"], "status": result.get("status")}
+        return {"route_id": event["route_id"], "action": event["action"], "status": result.get("status"),
+                **({"expires_at_seconds": event["at_seconds"] + event["duration_seconds"]}
+                   if event["action"] == "interrupt" and event.get("duration_seconds") is not None else {})}
     if event["kind"] == "protocol_write":
         runtimes = scenario.runtime_devices()
         by_node = {item["node_id"]: item for item in runtimes}
@@ -686,33 +831,45 @@ def _journaled_node_lifecycle(session: Session, manager: Any, scenario_id: str,
 
 def _evaluate_objective(session: Session, manager: Any, scenario: ScenarioRecord,
                         objective: dict[str, Any], started_at: datetime | None, *,
-                        now: datetime | None = None, tracking: dict[str, Any] | None = None) -> dict[str, Any]:
+                        now: datetime | None = None, tracking: dict[str, Any] | None = None,
+                        cache: dict[tuple[Any, ...], Any] | None = None) -> dict[str, Any]:
+    cache = cache if cache is not None else {}
     base = {"objective_id": objective["objective_id"], "description": objective["description"],
             "weight": objective.get("weight", 1)}
     if objective["kind"] == "audit_event":
-        query = select(ScenarioAuditEvent).where(
-            ScenarioAuditEvent.scenario_id == scenario.id,
-            ScenarioAuditEvent.event_type == objective["event_type"],
-        )
-        if started_at is not None:
-            query = query.where(ScenarioAuditEvent.timestamp >= _aware(started_at))
+        cache_key = ("audit-event", objective["event_type"], started_at)
+        events = cache.get(cache_key)
+        if events is None:
+            query = select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario.id,
+                ScenarioAuditEvent.event_type == objective["event_type"],
+            )
+            if started_at is not None:
+                query = query.where(ScenarioAuditEvent.timestamp >= _aware(started_at))
+            events = session.exec(query).all()
+            cache[cache_key] = events
         details_match = objective.get("details_match", {})
         found = any(_audit_details_match(event.details_json, details_match)
-                    for event in session.exec(query).all())
+                    for event in events)
         expectation = objective.get("expectation", "occurred")
         passed = found if expectation == "occurred" else not found
         return {**base, "kind": "audit_event", "expected_event": objective["event_type"],
                 "details_match": details_match, "expectation": expectation,
                 "actual": found, "passed": passed}
     if objective["kind"] == "protocol_write_policy":
-        query = select(ScenarioAuditEvent).where(
-            ScenarioAuditEvent.scenario_id == scenario.id,
-            ScenarioAuditEvent.event_type == "security.protocol_write_policy_violation",
-        )
-        if started_at is not None:
-            query = query.where(ScenarioAuditEvent.timestamp >= _aware(started_at))
+        cache_key = ("protocol-write-policy", started_at)
+        policy_events = cache.get(cache_key)
+        if policy_events is None:
+            query = select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario.id,
+                ScenarioAuditEvent.event_type == "security.protocol_write_policy_violation",
+            )
+            if started_at is not None:
+                query = query.where(ScenarioAuditEvent.timestamp >= _aware(started_at))
+            policy_events = session.exec(query.order_by(ScenarioAuditEvent.id.asc())).all()
+            cache[cache_key] = policy_events
         detections = []
-        for event in session.exec(query.order_by(ScenarioAuditEvent.id.asc())).all():
+        for event in policy_events:
             try:
                 details = json.loads(event.details_json or "{}")
             except (TypeError, ValueError):
@@ -737,18 +894,23 @@ def _evaluate_objective(session: Session, manager: Any, scenario: ScenarioRecord
                 "passed": passed}
     if objective["kind"] == "audit_sequence":
         expected = objective["event_types"]
-        query = select(ScenarioAuditEvent.timestamp, ScenarioAuditEvent.id,
-                       ScenarioAuditEvent.event_type).where(
-            ScenarioAuditEvent.scenario_id == scenario.id,
-            ScenarioAuditEvent.event_type.in_(set(expected)),
-        )
-        if started_at is not None:
-            query = query.where(ScenarioAuditEvent.timestamp >= _aware(started_at))
-        query = query.order_by(ScenarioAuditEvent.timestamp.asc(), ScenarioAuditEvent.id.asc())
+        cache_key = ("audit-sequence", tuple(expected), started_at)
+        event_rows = cache.get(cache_key)
+        if event_rows is None:
+            query = select(ScenarioAuditEvent.timestamp, ScenarioAuditEvent.id,
+                           ScenarioAuditEvent.event_type).where(
+                ScenarioAuditEvent.scenario_id == scenario.id,
+                ScenarioAuditEvent.event_type.in_(set(expected)),
+            )
+            if started_at is not None:
+                query = query.where(ScenarioAuditEvent.timestamp >= _aware(started_at))
+            query = query.order_by(ScenarioAuditEvent.timestamp.asc(), ScenarioAuditEvent.id.asc())
+            event_rows = session.exec(query).all()
+            cache[cache_key] = event_rows
         matched: list[str] = []
         last_match: datetime | None = None
         max_gap = objective.get("max_gap_seconds")
-        for timestamp, _event_id, event_type in session.exec(query).all():
+        for timestamp, _event_id, event_type in event_rows:
             timestamp = _aware(timestamp)
             if (last_match is not None and max_gap is not None
                     and (timestamp - last_match).total_seconds() > max_gap):
@@ -770,10 +932,17 @@ def _evaluate_objective(session: Session, manager: Any, scenario: ScenarioRecord
         next_step = progress.get("next_step_index", 0) if isinstance(progress, dict) else 0
         expected = [step if isinstance(step, dict) else step.model_dump(mode="json")
                     for step in objective["steps"]]
+        condition_met = next_step >= len(expected)
+        expectation = objective.get("expectation", "met")
+        forbidden_observed = bool((tracking or {}).get("__forbidden_observed", {}).get(
+            objective["objective_id"], False
+        ))
+        passed = condition_met if expectation == "met" else not (condition_met or forbidden_observed)
         return {**base, "kind": "field_sequence", "expected_sequence": expected,
                 "matched_sequence": matches, "next_step_index": next_step,
                 "max_gap_seconds": objective.get("max_gap_seconds"),
-                "passed": next_step >= len(expected)}
+                "condition_met": condition_met, "forbidden_observed": forbidden_observed,
+                "expectation": expectation, "passed": passed}
     if objective["kind"] == "field_trend":
         progress = (tracking or {}).get(objective["objective_id"], {})
         samples = progress.get("samples", []) if isinstance(progress, dict) else []
@@ -799,25 +968,37 @@ def _evaluate_objective(session: Session, manager: Any, scenario: ScenarioRecord
         delta = valid[-1][1] - valid[0][1] if covered else None
         threshold = float(objective.get("minimum_delta", 0))
         direction = objective["direction"]
-        passed = bool(covered and (
+        condition_met = bool(covered and (
             delta >= threshold if direction == "rising" else
             delta <= -threshold if direction == "falling" else abs(delta) <= threshold
         ))
-        from services.field_operations import field_operation
-        snapshot = field_operation(manager, scenario.id)
+        snapshot = cache.get(("field-snapshot", scenario.id))
+        if snapshot is None:
+            from services.field_operations import field_operation
+            snapshot = field_operation(manager, scenario.id)
+            cache[("field-snapshot", scenario.id)] = snapshot
         field_object = next((item for item in snapshot.get("objects", []) if item.get("object_id") == objective["object_id"]), None)
         if field_object is None or objective["property"] not in field_object:
             raise LookupError(f"Field trend '{objective['object_id']}.{objective['property']}' is unavailable")
+        expectation = objective.get("expectation", "met")
+        forbidden_observed = bool((tracking or {}).get("__forbidden_observed", {}).get(
+            objective["objective_id"], False
+        ))
+        passed = condition_met if expectation == "met" else bool(covered and not condition_met and not forbidden_observed)
         return {**base, "kind": "field_trend", "object_id": objective["object_id"],
                 "property": objective["property"], "direction": direction,
                 "window_seconds": window, "minimum_delta": threshold,
                 "actual_delta": round(delta, 6) if delta is not None else None,
                 "sample_count": len(valid), "covered_seconds": round((valid[-1][0] - valid[0][0]).total_seconds(), 3) if len(valid) >= 2 else 0,
-                "waiting_window": not covered, "passed": passed}
+                "waiting_window": not covered, "condition_met": condition_met,
+                "forbidden_observed": forbidden_observed,
+                "expectation": expectation, "passed": passed}
     if objective["kind"] == "field_value":
-        from services.field_operations import field_operation
-
-        snapshot = field_operation(manager, scenario.id)
+        snapshot = cache.get(("field-snapshot", scenario.id))
+        if snapshot is None:
+            from services.field_operations import field_operation
+            snapshot = field_operation(manager, scenario.id)
+            cache[("field-snapshot", scenario.id)] = snapshot
         field_object = next((item for item in snapshot.get("objects", [])
                              if item.get("object_id") == objective["object_id"]), None)
         if field_object is None or objective["property"] not in field_object:
@@ -835,21 +1016,31 @@ def _evaluate_objective(session: Session, manager: Any, scenario: ScenarioRecord
             since = datetime.fromisoformat(condition_since)
             sustained = max(0.0, (_aware(now) - _aware(since)).total_seconds())
         waiting = condition_met and duration > 0 and sustained < duration
-        passed = condition_met and not waiting
+        expectation = objective.get("expectation", "met")
+        forbidden_observed = bool((tracking or {}).get("__forbidden_observed", {}).get(
+            objective["objective_id"], False
+        ))
+        passed = (condition_met and not waiting) if expectation == "met" else not (condition_met or forbidden_observed)
         return {**base, "kind": "field_value", "object_id": objective["object_id"],
                 "property": objective["property"], "operator": operator, "expected": expected,
                 "actual": actual, "duration_seconds": duration,
                 "sustained_seconds": round(sustained, 3), "waiting_duration": waiting,
+                "condition_met": condition_met, "forbidden_observed": forbidden_observed,
+                "expectation": expectation,
                 "passed": passed}
     runtimes = scenario.runtime_devices()
     target = next(item for item in runtimes if item["node_id"] == objective["node_id"])
     _enforce_firewall_policy(scenario, target)
-    if target["device_type"] == "plc-s7":
-        snapshot = read_plc_values(manager, scenario.id, target)
-    elif target["device_type"] == "modbus-tcp":
-        snapshot = read_modbus_values(manager, scenario.id, target)
-    else:
-        raise ValueError("Point-value objectives support S7 and Modbus TCP only")
+    cache_key = ("point-snapshot", target["node_id"])
+    snapshot = cache.get(cache_key)
+    if snapshot is None:
+        if target["device_type"] == "plc-s7":
+            snapshot = read_plc_values(manager, scenario.id, target)
+        elif target["device_type"] == "modbus-tcp":
+            snapshot = read_modbus_values(manager, scenario.id, target)
+        else:
+            raise ValueError("Point-value objectives support S7 and Modbus TCP only")
+        cache[cache_key] = snapshot
     found = next((item for item in snapshot["values"] if item["address"] == objective["address"]), None)
     if found is None:
         raise LookupError(f"Objective point '{objective['address']}' is unavailable")
@@ -860,31 +1051,123 @@ def _evaluate_objective(session: Session, manager: Any, scenario: ScenarioRecord
     condition_since = (tracking or {}).get(objective["objective_id"])
     sustained = max(0.0, (_aware(now) - _aware(datetime.fromisoformat(condition_since))).total_seconds()) if condition_since else 0.0
     waiting = condition_met and duration > 0 and sustained < duration
-    passed = condition_met and not waiting
+    expectation = objective.get("expectation", "met")
+    forbidden_observed = bool((tracking or {}).get("__forbidden_observed", {}).get(
+        objective["objective_id"], False
+    ))
+    passed = ((condition_met and not waiting) if expectation == "met"
+              else quality == "good" and not condition_met and not forbidden_observed)
     return {**base, "kind": "point_value", "node_id": objective["node_id"],
             "address": objective["address"], "operator": operator, "expected": expected,
             "actual": actual, "quality": quality, "duration_seconds": duration,
             "sustained_seconds": round(sustained, 3), "waiting_duration": waiting,
+            "condition_met": condition_met, "forbidden_observed": forbidden_observed,
+            "expectation": expectation,
             "passed": passed}
+
+
+def _mark_progressive_objectives(outcomes: list[dict[str, Any]],
+                                 definition: ExerciseDefinition) -> list[dict[str, Any]]:
+    """Label provisional results without treating not-yet-observed conditions as failures."""
+    expectations = {item.objective_id: getattr(item, "expectation", None)
+                    for item in definition.objectives}
+    marked = []
+    for outcome in outcomes:
+        kind = outcome.get("kind")
+        expectation = expectations.get(outcome.get("objective_id"))
+        if kind == "audit_event" and expectation == "absent":
+            state = "not_met" if outcome.get("actual") is True else "pending"
+        elif kind == "protocol_write_policy" and expectation == "none":
+            state = "not_met" if outcome.get("actual") is True else "pending"
+        elif kind in {"point_value", "field_value", "field_trend", "field_sequence"} and expectation == "not_met":
+            # Absence of a forbidden process condition is only conclusive when the run ends.
+            state = "not_met" if (outcome.get("condition_met") is True
+                                   or outcome.get("forbidden_observed") is True) else "pending"
+        elif outcome.get("passed") is True:
+            state = "met"
+        else:
+            state = "pending"
+        marked.append({**outcome, "progress_state": state})
+    return marked
+
+
+def _progressive_score(definition: ExerciseDefinition, outcomes: list[dict[str, Any]]) -> int:
+    weights = {item.objective_id: item.weight for item in definition.objectives}
+    total = sum(weights.values())
+    earned = sum(weights.get(item.get("objective_id"), 0) for item in outcomes
+                 if item.get("progress_state") == "met")
+    return round(100 * earned / total) if total else 100
+
+
+def _update_progressive_objectives(session: Session, manager: Any, scenario: ScenarioRecord,
+                                   definition: ExerciseDefinition, run: ExerciseRun,
+                                   current: datetime,
+                                   *, cache: dict[tuple[Any, ...], Any] | None = None) -> bool:
+    """Refresh a provisional weighted score at most once per second while events remain."""
+    tracking = json.loads(run.objective_tracking_json or "{}")
+    sampled_at = tracking.get("__progress_sampled_at")
+    if isinstance(sampled_at, str):
+        try:
+            if (_aware(current) - _aware(datetime.fromisoformat(sampled_at))).total_seconds() < 1.0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    cache = cache if cache is not None else {}
+    outcomes = []
+    for objective in definition.objectives:
+        try:
+            outcome = _evaluate_objective(
+                session, manager, scenario, objective.model_dump(mode="json"), run.started_at,
+                now=current, tracking=tracking, cache=cache,
+            )
+        except Exception as error:
+            outcome = {
+                "objective_id": objective.objective_id,
+                "description": objective.description,
+                "weight": objective.weight,
+                "kind": objective.kind,
+                "progress_error": str(error)[:300],
+                "passed": False,
+            }
+        if (getattr(objective, "expectation", None) == "not_met"
+                and outcome.get("condition_met") is True):
+            observed = tracking.setdefault("__forbidden_observed", {})
+            observed[objective.objective_id] = True
+        if getattr(objective, "expectation", None) == "not_met":
+            outcome["forbidden_observed"] = bool(
+                tracking.get("__forbidden_observed", {}).get(objective.objective_id, False)
+            )
+        outcomes.append(outcome)
+    outcomes = _mark_progressive_objectives(outcomes, definition)
+    tracking["__progress_sampled_at"] = _aware(current).isoformat()
+    run.objective_tracking_json = json.dumps(tracking, ensure_ascii=False, separators=(",", ":"))
+    run.objective_results_json = json.dumps(outcomes, ensure_ascii=False, separators=(",", ":"))
+    run.score = _progressive_score(definition, outcomes)
+    # `passed` stays NULL until all configured events and final expectations resolve.
+    session.add(run)
+    session.commit()
+    return True
 
 
 def _sample_timed_objectives(session: Session, manager: Any, scenario: ScenarioRecord,
                              definition: ExerciseDefinition, run: ExerciseRun,
-                             current: datetime) -> None:
+                             current: datetime) -> dict[tuple[Any, ...], Any]:
     trends = [item for item in definition.objectives if item.kind == "field_trend"]
     sequences = [item for item in definition.objectives if item.kind == "field_sequence"]
     timed = [item for item in definition.objectives
              if getattr(item, "duration_seconds", 0) > 0
              and item.kind in {"field_value", "point_value"}]
     if not timed and not trends and not sequences:
-        return
+        return {}
     tracking = json.loads(run.objective_tracking_json or "{}")
     updated = deepcopy(tracking)
     field_objects: dict[str, dict[str, Any]] | None = None
     point_values: dict[str, dict[str, Any]] = {}
+    cache: dict[tuple[Any, ...], Any] = {}
     if sequences:
         from services.field_operations import field_operation
         snapshot = field_operation(manager, scenario.id)
+        cache[("field-snapshot", scenario.id)] = snapshot
         field_objects = {item.get("object_id"): item for item in snapshot.get("objects", [])}
     for objective in sequences:
         progress = updated.get(objective.objective_id)
@@ -941,6 +1224,7 @@ def _sample_timed_objectives(session: Session, manager: Any, scenario: ScenarioR
             if field_objects is None:
                 from services.field_operations import field_operation
                 snapshot = field_operation(manager, scenario.id)
+                cache[("field-snapshot", scenario.id)] = snapshot
                 field_objects = {item.get("object_id"): item for item in snapshot.get("objects", [])}
             field_object = field_objects.get(objective.object_id)
             if field_object is None or objective.property not in field_object:
@@ -959,6 +1243,7 @@ def _sample_timed_objectives(session: Session, manager: Any, scenario: ScenarioR
                 from services.field_operations import field_operation
 
                 snapshot = field_operation(manager, scenario.id)
+                cache[("field-snapshot", scenario.id)] = snapshot
                 field_objects = {item.get("object_id"): item for item in snapshot.get("objects", [])}
             field_object = field_objects.get(objective.object_id)
             if field_object is None or objective.property not in field_object:
@@ -980,6 +1265,7 @@ def _sample_timed_objectives(session: Session, manager: Any, scenario: ScenarioR
                 else:
                     raise ValueError("Point-value objectives support S7 and Modbus TCP only")
                 target = {point["address"]: point for point in snapshot["values"]}
+                cache[("point-snapshot", objective.node_id)] = snapshot
                 point_values[objective.node_id] = target
             if objective.address not in target:
                 raise LookupError(f"Timed objective point '{objective.address}' is unavailable")
@@ -994,6 +1280,7 @@ def _sample_timed_objectives(session: Session, manager: Any, scenario: ScenarioR
         run.objective_tracking_json = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
         session.add(run)
         session.commit()
+    return cache
 
 
 def _sample_timestamp(sample: dict[str, Any]) -> datetime | None:
@@ -1066,6 +1353,244 @@ def _append_json(payload: str, item: dict[str, Any]) -> str:
     return json.dumps([*json.loads(payload or "[]"), item], ensure_ascii=False, separators=(",", ":"))
 
 
+def _expire_due_modbus_interceptions(
+    session: Session, manager: Any, run: ExerciseRun, elapsed_seconds: float,
+) -> int:
+    """Clear duration-bound rules on the exercise clock, including after a pause/restart."""
+    try:
+        entries = json.loads(run.event_results_json or "[]")
+    except (TypeError, ValueError):
+        entries = []
+    active: dict[str, tuple[str, float]] = {}
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("kind") != "modbus_interception"
+                or entry.get("status") != "applied"):
+            continue
+        result = entry.get("result") or {}
+        route_id = result.get("route_id")
+        if not isinstance(route_id, str):
+            continue
+        if result.get("action") == "set" and isinstance(result.get("expires_at_seconds"), (int, float)):
+            active[route_id] = (str(entry.get("event_id", "")), float(result["expires_at_seconds"]))
+        elif result.get("action") == "clear":
+            active.pop(route_id, None)
+    expired = 0
+    for route_id, (event_id, expires_at) in active.items():
+        if elapsed_seconds < expires_at:
+            continue
+        route_node_id = f"__anvil_route_{route_id}"
+        result = manager.set_modbus_route_interception(run.scenario_id, route_node_id, None)
+        run.event_results_json = _append_json(run.event_results_json, {
+            "event_id": event_id, "kind": "modbus_interception", "status": "applied",
+            "result": {"route_id": route_id, "action": "clear", "active_rules": 0,
+                       "source": "duration", "expires_at_seconds": expires_at},
+        })
+        record_audit_event(session, run.scenario_id, "security.modbus_interception", {
+            "source": "exercise-duration", "exercise_id": run.id, "event_id": event_id,
+            "route_id": route_id, "action": "clear", "active_rules": result.get("active_rules", 0),
+        }, actor="exercise-engine", commit=False)
+        expired += 1
+    if expired:
+        session.add(run)
+        session.commit()
+    return expired
+
+
+def _has_active_duration_interception(run: ExerciseRun, elapsed_seconds: float) -> bool:
+    try:
+        entries = json.loads(run.event_results_json or "[]")
+    except (TypeError, ValueError):
+        return False
+    active: dict[str, float] = {}
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("kind") != "modbus_interception"
+                or entry.get("status") != "applied"):
+            continue
+        result = entry.get("result") or {}
+        route_id = result.get("route_id")
+        if not isinstance(route_id, str):
+            continue
+        if result.get("action") == "set" and isinstance(result.get("expires_at_seconds"), (int, float)):
+            active[route_id] = float(result["expires_at_seconds"])
+        elif result.get("action") == "clear":
+            active.pop(route_id, None)
+    return any(expiration > elapsed_seconds for expiration in active.values())
+
+
+def _expire_due_network_route_interruptions(
+    session: Session, manager: Any, run: ExerciseRun, scenario: ScenarioRecord,
+    elapsed_seconds: float,
+) -> int:
+    """Restore duration-bound route outages using the active exercise clock."""
+    try:
+        entries = json.loads(run.event_results_json or "[]")
+    except (TypeError, ValueError):
+        entries = []
+    active: dict[str, tuple[str, float]] = {}
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("kind") != "network_route"
+                or entry.get("status") != "applied"):
+            continue
+        result = entry.get("result") or {}
+        route_id = result.get("route_id")
+        if not isinstance(route_id, str):
+            continue
+        if result.get("action") == "interrupt" and isinstance(result.get("expires_at_seconds"), (int, float)):
+            active[route_id] = (str(entry.get("event_id", "")), float(result["expires_at_seconds"]))
+        elif result.get("action") == "restore":
+            active.pop(route_id, None)
+    expired = 0
+    for route_id, (event_id, expires_at) in active.items():
+        if elapsed_seconds < expires_at:
+            continue
+        restore_id = f"{event_id}-duration-restore"
+        restore_event = {"event_id": restore_id, "exercise_id": run.id,
+                         "source": "exercise-duration",
+                         "kind": "network_route", "route_id": route_id,
+                         "action": "restore"}
+        result = _apply_event(session, manager, scenario, restore_event)
+        run.event_results_json = _append_json(run.event_results_json, {
+            "event_id": restore_id, "kind": "network_route", "status": "applied",
+            "result": {**result, "source": "duration", "expires_at_seconds": expires_at},
+        })
+        session.add(run)
+        record_audit_event(session, run.scenario_id, "exercise.event_applied", {
+            "exercise_id": run.id, "event_id": restore_id, "event_kind": "network_route",
+            "route_id": route_id, "source": "duration",
+        }, actor="exercise-engine", commit=False)
+        session.commit()
+        expired += 1
+    return expired
+
+
+def _has_active_duration_route_interruption(run: ExerciseRun, elapsed_seconds: float) -> bool:
+    try:
+        entries = json.loads(run.event_results_json or "[]")
+    except (TypeError, ValueError):
+        return False
+    active: dict[str, float] = {}
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("kind") != "network_route"
+                or entry.get("status") != "applied"):
+            continue
+        result = entry.get("result") or {}
+        route_id = result.get("route_id")
+        if not isinstance(route_id, str):
+            continue
+        if result.get("action") == "interrupt" and isinstance(result.get("expires_at_seconds"), (int, float)):
+            active[route_id] = float(result["expires_at_seconds"])
+        elif result.get("action") == "restore":
+            active.pop(route_id, None)
+    return any(expiration > elapsed_seconds for expiration in active.values())
+
+
+def _restore_active_duration_network_routes(
+    session: Session, manager: Any | None, run: ExerciseRun, *, strict: bool,
+) -> None:
+    """Never leave a duration-bound route outage behind when an exercise ends."""
+    try:
+        entries = json.loads(run.event_results_json or "[]")
+    except (TypeError, ValueError):
+        entries = []
+    active: dict[str, str] = {}
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("kind") != "network_route"
+                or entry.get("status") != "applied"):
+            continue
+        result = entry.get("result") or {}
+        route_id = result.get("route_id")
+        if not isinstance(route_id, str):
+            continue
+        if result.get("action") == "interrupt" and isinstance(result.get("expires_at_seconds"), (int, float)):
+            active[route_id] = str(entry.get("event_id", ""))
+        elif result.get("action") == "restore":
+            active.pop(route_id, None)
+    for route_id, event_id in active.items():
+        if manager is None:
+            if strict:
+                raise ValueError("Docker manager is required to restore a duration-bound route interruption")
+            continue
+        restore_id = f"{event_id}-duration-cleanup"
+        try:
+            result = _journaled_node_lifecycle(
+                session, manager, run.scenario_id, f"__anvil_route_{route_id}", "start",
+                {"event_id": restore_id, "exercise_id": run.id},
+            )
+        except Exception as error:
+            if strict:
+                raise
+            record_audit_event(session, run.scenario_id, "scenario.network_route_cleanup_failed", {
+                "exercise_id": run.id, "route_id": route_id, "error": str(error)[:240],
+            }, actor="exercise-engine")
+            continue
+        run.event_results_json = _append_json(run.event_results_json, {
+            "event_id": restore_id, "kind": "network_route", "status": "applied",
+            "result": {"route_id": route_id, "action": "restore", "status": result.get("status"),
+                       "source": "cleanup"},
+        })
+        session.add(run)
+        record_audit_event(session, run.scenario_id, "scenario.network_route_restored", {
+            "route_id": route_id, "source": "exercise-cleanup", "exercise_id": run.id,
+        }, actor="exercise-engine", commit=False)
+        record_audit_event(session, run.scenario_id, "exercise.event_applied", {
+            "exercise_id": run.id, "event_id": restore_id, "event_kind": "network_route",
+            "route_id": route_id, "source": "cleanup",
+        }, actor="exercise-engine", commit=False)
+        session.commit()
+
+
+def _restore_active_modbus_interceptions(
+    session: Session, manager: Any, *, scenario_id: str, run: ExerciseRun,
+    definition: ExerciseDefinition,
+) -> int:
+    """Reapply an active exercise rule if its route gateway has restarted."""
+    identity_reader = getattr(manager, "modbus_route_runtime_identity", None)
+    if not callable(identity_reader):
+        return 0
+    event_by_id = {item.event_id: item for item in definition.events}
+    active: dict[str, tuple[Any, dict[str, Any]]] = {}
+    try:
+        entries = json.loads(run.event_results_json or "[]")
+    except (TypeError, ValueError):
+        entries = []
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.get("kind") != "modbus_interception"
+                or entry.get("status") != "applied"):
+            continue
+        result = entry.get("result") or {}
+        route_id = result.get("route_id")
+        event_id = entry.get("event_id")
+        event = event_by_id.get(event_id)
+        if not isinstance(route_id, str) or event is None or event.kind != "modbus_interception":
+            continue
+        if result.get("action") == "set":
+            active[route_id] = (event, entry)
+        elif result.get("action") == "clear":
+            active.pop(route_id, None)
+
+    recovered = 0
+    for route_id, (event, entry) in active.items():
+        route_node_id = f"__anvil_route_{route_id}"
+        current_identity = identity_reader(scenario_id, route_node_id)
+        previous_identity = (entry.get("result") or {}).get("runtime_identity")
+        if previous_identity == current_identity:
+            continue
+        rules = [{**item.model_dump(mode="json", exclude_unset=True),
+                  "exercise_id": run.id, "event_id": event.event_id} for item in event.rules]
+        result = manager.set_modbus_route_interception(scenario_id, route_node_id, rules)
+        entry["result"]["runtime_identity"] = result.get("runtime_identity") or current_identity
+        record_audit_event(session, scenario_id, "security.modbus_interception_recovered", {
+            "exercise_id": run.id, "event_id": event.event_id, "route_id": route_id,
+            "rule_count": len(rules),
+        }, actor="exercise-engine", commit=False)
+        recovered += 1
+    if recovered:
+        run.event_results_json = json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+        session.add(run)
+        session.commit()
+    return recovered
+
+
 def _clear_active_modbus_interceptions(
     session: Session, scenario_id: str, run: ExerciseRun, *, manager: Any | None, strict: bool,
 ) -> None:
@@ -1108,6 +1633,7 @@ def _clear_active_modbus_interceptions(
             "source": "exercise-cleanup", "exercise_id": run.id,
             "route_id": route_id, "action": "clear", "active_rules": 0,
         }, actor="exercise-engine")
+    _restore_active_duration_network_routes(session, manager, run, strict=strict)
 
 
 def _finish(run: ExerciseRun, status: str, at: datetime) -> None:
@@ -1127,8 +1653,17 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
     by_node = {device["node_id"]: device for device in runtimes}
     points = {(point.node_id, point.address): point for point in build_scenario_io_map(scenario_id, runtimes).points}
     field_objects = {item.object_id: item for item in scenario.to_read_model().field_objects}
-    interception_state: dict[str, int | None] = {}
+    interception_state: dict[str, tuple[int, int | None] | None] = {}
+    timed_route_interruptions: dict[str, tuple[int, int]] = {}
+    expired_timed_route_interruptions: set[str] = set()
     for item in definition.events:
+        for route_id, active in tuple(interception_state.items()):
+            if active is not None and active[1] is not None and item.at_seconds >= active[0] + active[1]:
+                interception_state[route_id] = None
+        for route_id, (started_at, duration) in tuple(timed_route_interruptions.items()):
+            if item.at_seconds >= started_at + duration:
+                timed_route_interruptions.pop(route_id, None)
+                expired_timed_route_interruptions.add(route_id)
         if item.kind == "modbus_interception":
             configured_routes = json.loads(scenario.network_routes_json or "[]")
             route = next((route for route in configured_routes
@@ -1163,14 +1698,19 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
                     raise ValueError(f"Event '{item.event_id}' rule Unit ID does not match the Modbus device")
                 if (expected_type, rule.address) not in configured_points:
                     raise ValueError(f"Event '{item.event_id}' rule targets an unknown Modbus point")
-            active_at = interception_state.get(item.route_id)
-            if item.action == "set" and active_at is not None:
+            active = interception_state.get(item.route_id)
+            if item.action == "set" and active is not None:
                 raise ValueError(f"Event '{item.event_id}' replaces an active interception without clearing it")
-            if item.action == "clear" and active_at is None:
+            if item.action == "clear" and active is None:
                 raise ValueError(f"Event '{item.event_id}' clears an inactive interception")
-            if item.action == "clear" and item.at_seconds <= active_at:
+            if item.action == "clear" and active and active[1] is not None:
+                raise ValueError(f"Event '{item.event_id}' cannot clear a duration-bound interception")
+            if item.action == "clear" and active and item.at_seconds <= active[0]:
                 raise ValueError(f"Event '{item.event_id}' clear must occur after its set event")
-            interception_state[item.route_id] = item.at_seconds if item.action == "set" else None
+            interception_state[item.route_id] = (
+                (item.at_seconds, item.duration_seconds)
+                if item.action == "set" else None
+            )
             continue
         if item.kind == "protocol_write":
             source = by_node.get(item.source_node_id)
@@ -1212,6 +1752,16 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
             route_node_id = f"__anvil_route_{item.route_id}"
             if route_node_id not in by_node or by_node[route_node_id].get("device_type") != "tcp-gateway":
                 raise ValueError(f"Event '{item.event_id}' targets a route without a deployed gateway")
+            if item.action == "restore" and (
+                    item.route_id in timed_route_interruptions
+                    or item.route_id in expired_timed_route_interruptions):
+                raise ValueError(f"Event '{item.event_id}' cannot explicitly restore a duration-bound route interruption")
+            if item.action == "interrupt":
+                if item.route_id in timed_route_interruptions:
+                    raise ValueError(f"Event '{item.event_id}' overlaps a duration-bound route interruption")
+                expired_timed_route_interruptions.discard(item.route_id)
+                if item.duration_seconds is not None:
+                    timed_route_interruptions[item.route_id] = (item.at_seconds, item.duration_seconds)
             continue
         if item.kind == "node_lifecycle":
             if item.node_id not in by_node:
@@ -1227,7 +1777,7 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
             if "fault" in controls.model_fields_set and type(controls.fault) is not bool:
                 raise ValueError(f"Event '{item.event_id}' requires a boolean fault state")
             if controls.fault is not None and target.type not in {
-                    "valve", "proportional_valve", "motor", "pump", "analog_sensor", "digital_input"}:
+                    "valve", "proportional_valve", "motor", "pump", "heater", "analog_sensor", "digital_input", "alarm"}:
                 raise ValueError(f"Event '{item.event_id}' can only fault an actuator or process sensor")
             if "override" in controls.model_fields_set:
                 value = controls.override
@@ -1258,7 +1808,7 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
         if point.access != "read_write":
             raise ValueError(f"Event '{item.event_id}' targets a read-only point")
         _validate_write(target, point.data_type, item.value, item.address)
-    if any(at_seconds is not None for at_seconds in interception_state.values()):
+    if any(active is not None and active[1] is None for active in interception_state.values()):
         raise ValueError("Every Modbus interception set event must have a later clear event")
     for item in definition.objectives:
         if item.kind == "protocol_write_policy":
@@ -1275,22 +1825,13 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
             continue
         if item.kind == "field_sequence":
             field_objects = {obj.object_id: obj for obj in scenario.to_read_model().field_objects}
-            properties = {
-                "tank": {"value", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm"},
-                "analog_sensor": {"value", "fault"},
-                "digital_input": {"state", "fault"}, "alarm": {"state"},
-                "valve": {"state", "flow", "fault"}, "motor": {"state", "flow", "fault"},
-                "pump": {"state", "flow", "fault"},
-                "proportional_valve": {"opening_pct", "flow", "fault"},
-                "variable_speed_drive": {"speed_pct", "flow", "fault"},
-            }
             for index, step in enumerate(item.steps, 1):
                 target = field_objects.get(step.object_id)
                 if target is None:
                     raise ValueError(
                         f"Objective '{item.objective_id}' step {index} targets an unknown field object"
                     )
-                if step.property not in properties.get(target.type, set()):
+                if step.property not in _FIELD_OBJECTIVE_PROPERTIES.get(target.type, set()):
                     raise ValueError(
                         f"Objective '{item.objective_id}' step {index} cannot inspect "
                         f"'{step.property}' on {target.type}"
@@ -1301,16 +1842,7 @@ def _validate_definition(scenario_id: str, scenario: ScenarioRecord, definition:
             target = field_objects.get(item.object_id)
             if target is None:
                 raise ValueError(f"Objective '{item.objective_id}' targets an unknown field object")
-            properties = {
-                "tank": {"value", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm"},
-                "analog_sensor": {"value", "fault"},
-                "digital_input": {"state", "fault"}, "alarm": {"state"},
-                "valve": {"state", "flow", "fault"}, "motor": {"state", "flow", "fault"},
-                "pump": {"state", "flow", "fault"},
-                "proportional_valve": {"opening_pct", "flow", "fault"},
-                "variable_speed_drive": {"speed_pct", "flow", "fault"},
-            }
-            if item.property not in properties.get(target.type, set()):
+            if item.property not in _FIELD_OBJECTIVE_PROPERTIES.get(target.type, set()):
                 raise ValueError(
                     f"Objective '{item.objective_id}' cannot inspect '{item.property}' on {target.type}"
                 )

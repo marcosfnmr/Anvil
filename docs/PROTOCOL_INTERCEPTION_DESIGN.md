@@ -46,9 +46,8 @@ lógicos 0/1; FC05 se codifica en la trama
 como `0x0000` o `0xFF00`. FC22 solo admite reemplazos UINT16.
 El scheduler aplica las acciones programadas y audita de forma durable
 activación y limpieza. Cancelar, completar o fallar el run intenta limpiar
-cualquier regla activa. La línea temporal ofrece
-instantes de inicio/fin explícitos mediante eventos set/clear, no una propiedad
-dedicada de duración. Cada mensaje realmente modificado entra en una cola
+cualquier regla activa. La línea temporal admite eventos set/clear y una
+duración automática en el evento set. Cada mensaje realmente modificado entra en una cola
 SQLite durable y acotada en el volumen del gateway, vinculada al ejercicio,
 evento, ruta y regla. El colector la incorpora a la cadena de auditoría como
 security.modbus_interception_match, sin almacenar valores ni tramas; los
@@ -121,6 +120,13 @@ Otras funciones no descritas aquí no se reescriben.
    response, función, Unit ID, registro, ruta y ejercicio; no registra el valor
    original/sustituido ni tramas completas.
 
+El gateway persiste primero el evento de coincidencia y solo después reenvía los
+bytes alterados. Si SQLite no puede guardar el evento, cierra el flujo sin
+entregar la respuesta modificada. `test_client_sees_rewritten_value_while_upstream_keeps_original`
+comprueba que la evidencia está disponible cuando el cliente recibe el cambio;
+`test_rewrite_fails_closed_if_audit_event_cannot_be_persisted` verifica el cierre
+ante un fallo de persistencia.
+
     FC03/04: cliente -- lectura --> gateway --> servidor
              cliente <-- respuesta alterada -- gateway <-- respuesta original
     FC06/16: cliente -- escritura original --> gateway (sustituye valor(es)) --> servidor
@@ -152,7 +158,14 @@ La API acepta una secuencia de eventos de este tipo:
 
 El fin se representa con otro evento `modbus_interception` de la misma ruta,
 `action: "clear"`, sin `rules` y con un `at_seconds` posterior. La duración es
-la diferencia entre ambos eventos. La API exige una ruta TCP interzona activa
+la diferencia entre ambos eventos. También se puede indicar `duration_seconds`
+en un evento `set` (1–86.400 segundos) y omitir el evento `clear`; el scheduler
+retira entonces las reglas automáticamente usando el reloj del ejercicio. El
+tiempo no avanza mientras el ejercicio está pausado, y la expiración queda
+registrada para que un reinicio del gateway no vuelva a instalar una regla ya
+vencida. No se permite combinar una duración automática con un `clear` explícito
+para la misma activación. Al cancelar, fallar o terminar el ejercicio se mantiene
+la limpieza general de reglas activas. La API exige una ruta TCP interzona activa
 desde una estación participante habilitada hacia un dispositivo Modbus TCP,
 el puerto real del servidor y un registro existente del tipo correspondiente:
 FC03/FC06/FC16/FC22/FC23 para holding register, FC04 para input register,
@@ -221,6 +234,9 @@ o lógica compatible, pueden cambiar el proceso modelado.
    reescritas desde la estación participante, persistencia de las coincidencias,
    puntuación del objetivo y valor efectivo almacenado por el servidor. El smoke
    Docker por ruta prueba FC05 real. Ambos limpian sus recursos temporales.
+   `integration/modbus_interception_duration_smoke.py` prueba con el scheduler
+   real la duración automática, el reloj de ejercicio y la rehidratación tras
+   reiniciar el gateway; verifica lecturas antes, durante y después del plazo.
 6. Regresión de rutas: S7, Modbus y TCP genérico sin regla mantienen el relay
    byte-transparente y el mismo aislamiento; la ruta no se publica en el host.
 

@@ -173,6 +173,7 @@ def create_user(payload: UserCreate, request: Request, session: SessionDependenc
 
 @users_router.patch("/{user_id}", response_model=UserRead)
 def update_user(user_id: str, payload: UserRoleUpdate, request: Request, session: SessionDependency) -> UserRead:
+    _lock_active_admin_accounts(session)
     user = session.get(PlatformUser, user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -198,6 +199,21 @@ def update_user(user_id: str, payload: UserRoleUpdate, request: Request, session
         )
     session.commit()
     return public_user(user)
+
+
+def _lock_active_admin_accounts(session: Session) -> None:
+    """Serialize account changes that could remove the final active administrator."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores SELECT .. FOR UPDATE. Take its write reservation before
+        # reading the admin count so concurrent workers see the committed change.
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        return
+    # Lock the active admin set in a stable order across DB workers. A concurrent
+    # demotion waits here, then re-reads the committed set before enforcing the
+    # last-admin invariant.
+    session.exec(select(PlatformUser.id).where(
+        PlatformUser.role == "admin", PlatformUser.active == True,  # noqa: E712
+    ).order_by(PlatformUser.id).with_for_update()).all()
 
 
 @users_router.post("/{user_id}/password", status_code=status.HTTP_204_NO_CONTENT)

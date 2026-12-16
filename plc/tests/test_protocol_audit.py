@@ -20,6 +20,8 @@ class ProtocolAuditQueueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "events.sqlite3")
             queue = ProtocolAuditQueue(path)
+            generation = queue.pending()["queue_generation"]
+            self.assertRegex(generation, r"^[0-9a-f]{32}$")
             queue.append("2026-10-09T00:00:00Z anvil.modbus: write")
             queue.append("2026-10-09T00:00:01Z anvil.plc.protocol: write")
             pending = queue.pending(limit=1)
@@ -29,11 +31,24 @@ class ProtocolAuditQueueTests(unittest.TestCase):
 
             reopened = ProtocolAuditQueue(path)
             pending = reopened.pending()
+            self.assertEqual(pending["queue_generation"], generation)
             self.assertEqual([event["id"] for event in pending["events"]], [1, 2])
             self.assertEqual(pending["cursor"], 2)
             reopened.acknowledge(pending["cursor"])
             self.assertEqual(reopened.pending()["events"], [])
             reopened.close()
+
+    def test_new_queue_database_gets_a_different_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "events.sqlite3")
+            queue = ProtocolAuditQueue(path)
+            previous_generation = queue.pending()["queue_generation"]
+            queue.close()
+            os.unlink(path)
+
+            replacement = ProtocolAuditQueue(path)
+            self.assertNotEqual(replacement.pending()["queue_generation"], previous_generation)
+            replacement.close()
 
     def test_queue_bounds_count_and_reports_dropped_oldest_events(self):
         queue = ProtocolAuditQueue(":memory:", capacity=2, max_bytes=4096)

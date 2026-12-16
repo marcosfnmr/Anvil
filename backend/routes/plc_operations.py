@@ -38,8 +38,10 @@ from services.scada_historian import (
     persist_scada_alarm_acknowledgement,
     persist_scada_alarms,
     read_scada_alarm_pending,
+    persist_scada_history_status,
     persist_scada_samples,
     read_scada_aggregates,
+    read_scada_history_status,
     read_scada_samples,
 )
 from services.io_map import build_scenario_io_map
@@ -54,6 +56,7 @@ from services.io_policy import validate_component_range as _validate_component_r
 from services.io_policy import validate_point_range
 from services.io_policy import validate_s7_write_value as _validate_s7_write_value
 from services.hmi_operations import acknowledge_hmi_alarm_state, evaluate_hmi_alarms, hmi_operation
+from services.field_process_quality import read_field_process_quality
 
 
 router = APIRouter(prefix="/api/scenarios", tags=["S7 console"])
@@ -68,7 +71,7 @@ LOGGER = logging.getLogger("anvil.audit")
 
 def _protocol_quality(values: list[dict[str, Any]]) -> str:
     qualities = {str(item.get("quality", "good")).lower() for item in values}
-    if any(value in {"bad", "failed", "invalid", "stale", "error"} for value in qualities):
+    if any(value in {"bad", "failed", "invalid", "stale", "waiting", "fault", "unknown", "error"} for value in qualities):
         return "degraded"
     return "good"
 
@@ -93,6 +96,33 @@ def _scada_read(scenario_id: UUID, node_id: str, path: str, session: Session, ma
             if pending:
                 scada_operation(manager, str(scenario_id), node_id, "alarms/restore", {"alarms": pending})
         result = scada_operation(manager, str(scenario_id), node_id, path, payload)
+        if path == "snapshot":
+            runtime_dropped = result.get("dropped_samples")
+            if type(runtime_dropped) is int and runtime_dropped >= 0:
+                persist_scada_history_status(session, str(scenario_id), node_id, runtime_dropped)
+            result.update(read_scada_history_status(session, str(scenario_id), node_id))
+        process_quality_by_target: dict[str, dict[str, str]] = {}
+        runtime_devices = record.runtime_devices()
+        if path in {"snapshot", "alarms"}:
+            selected = {item.strip() for item in scada["config"]["target_node_ids"].split(",") if item.strip()}
+            targets_with_field_inputs = [
+                item for item in runtime_devices
+                if item["node_id"] in selected
+            ]
+            process_quality_by_target = {
+                target["node_id"]: read_field_process_quality(manager, str(scenario_id), target)
+                for target in targets_with_field_inputs
+            }
+            if path == "snapshot":
+                for value in result.get("values", []):
+                    status = process_quality_by_target.get(value.get("node_id"), {}).get(value.get("address"))
+                    if status is not None:
+                        value["process_quality"] = status
+                        value["quality"] = status
+            for alarm in result.get("alarms", []):
+                status = process_quality_by_target.get(alarm.get("target_node_id"), {}).get(alarm.get("address"))
+                if status is not None and status != "good":
+                    alarm.update(quality=status, stale=True, value=None)
         if path in {"snapshot", "alarms"}:
             alarms = result.get("alarms", [])
             ready = result.get("ready", True)
@@ -101,7 +131,6 @@ def _scada_read(scenario_id: UUID, node_id: str, path: str, session: Session, ma
                 session, str(scenario_id), node_id, alarms, ready=ready,
             )
         if path == "snapshot":
-            runtime_devices = record.runtime_devices()
             selected = {item.strip() for item in scada["config"]["target_node_ids"].split(",") if item.strip()}
             targets = [item for item in runtime_devices if item["node_id"] in selected]
             io_map = build_scenario_io_map(str(scenario_id), targets)
@@ -185,7 +214,9 @@ def read_scada_history(scenario_id: UUID, node_id: str, session: SessionDependen
                 )
                 for value in sample["values"]
             ]
-        return {"scenario_id": scenario_key, "node_id": node_id, "samples": samples, "live": live}
+        history_status = read_scada_history_status(session, scenario_key, node_id)
+        return {"scenario_id": scenario_key, "node_id": node_id, "samples": samples,
+                "live": live, **history_status}
     except ScenarioNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except LookupError as error:
@@ -456,6 +487,12 @@ def read_hmi_targets(scenario_id: UUID, node_id: str, session: SessionDependency
             except DockerManagerError:
                 _record_read(session, str(scenario_id), node_id, target_id, protocol, [], failed=True)
                 raise
+            field_quality = read_field_process_quality(manager, str(scenario_id), target)
+            for value in target_values:
+                status = field_quality.get(value.get("address"))
+                if status is not None:
+                    value["process_quality"] = status
+                    value["quality"] = status
             _record_read(session, str(scenario_id), node_id, target_id, protocol, target_values)
             values.extend(
                 diagnose_reading_range(

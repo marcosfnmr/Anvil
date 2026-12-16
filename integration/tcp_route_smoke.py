@@ -26,15 +26,17 @@ def main() -> None:
     client = docker.from_env()
     existing = {
         item.get("IPAM", {}).get("Config", [{}])[0].get("Subnet")
-        for network in client.networks.list()
+        # The Docker Gate intentionally hides foreign networks and requires an
+        # ownership filter for listings. This smoke only needs Anvil subnets.
+        for network in client.networks.list(filters={"label": "anvil.managed=true"})
         for item in [network.attrs]
         if item.get("IPAM", {}).get("Config")
     }
-    subnets = next(((f"172.29.{octet}.0/24", f"172.29.{octet + 1}.0/24", f"172.29.{octet + 2}.0/24")
+    subnets = next(((f"10.254.{octet}.0/24", f"10.254.{octet + 1}.0/24", f"10.254.{octet + 2}.0/24")
                     for octet in range(200, 238, 3)
-                    if all(f"172.29.{value}.0/24" not in existing for value in (octet, octet + 1, octet + 2))), None)
+                    if all(f"10.254.{value}.0/24" not in existing for value in (octet, octet + 1, octet + 2))), None)
     if subnets is None:
-        raise RuntimeError("No free isolated test subnet triplet in 172.29.200.0/24–172.29.239.0/24")
+        raise RuntimeError("No free isolated test subnet triplet in 10.254.200.0/24–10.254.239.0/24")
     control_subnet, operations_subnet, field_subnet = subnets
     control_prefix = control_subnet.rsplit(".", 1)[0]
     operations_prefix = operations_subnet.rsplit(".", 1)[0]
@@ -80,8 +82,16 @@ def main() -> None:
     scenario = ScenarioCreate.model_validate(payload)
     runtime = ScenarioService._build_runtime_devices(scenario)
     manager = DockerManager(client)
+    runtime_manager = manager
     try:
         manager.deploy(scenario_id, scenario.network.subnet, runtime)
+        probe_docker_host = os.environ.get("ANVIL_ROUTE_SMOKE_PROBE_DOCKER_HOST")
+        if probe_docker_host:
+            # The Gate permits deployments but intentionally denies arbitrary
+            # exec in PLC/SCADA/HMI containers. Use a caller-supplied local
+            # daemon for this isolated smoke's in-container probe only.
+            probe_client = docker.DockerClient(base_url=probe_docker_host)
+            runtime_manager = DockerManager(probe_client)
         runtime_by_id = {item["node_id"]: item for item in runtime}
         hmi = runtime_by_id["route-hmi"]
         generic_route = hmi["config"]["tcp_routes"]["hmi-generic-tcp-modbus"]
@@ -96,7 +106,7 @@ def main() -> None:
                             else source["config"]["network_routes"][route.target_node_id])
                 probe_results.append({
                     "route_id": route.route_id,
-                    **manager.probe_network_route(
+                    **runtime_manager.probe_network_route(
                         scenario_id,
                         source_node_id=route.source_node_id,
                         host=endpoint["host"],
@@ -109,16 +119,24 @@ def main() -> None:
                 break
             time.sleep(0.25)
         if any(item["status"] != "reachable" for item in probe_results):
-            raise RuntimeError(f"Active route probes failed: {probe_results}")
+            diagnostics = []
+            for container in runtime_manager._scenario_containers(scenario_id):
+                container.reload()
+                labels = container.labels or {}
+                if labels.get("anvil.role") == "tcp-gateway":
+                    diagnostics.append({"name": container.name, "status": container.status,
+                                        "networks": (container.attrs.get("NetworkSettings") or {}).get("Networks"),
+                                        "logs": container.logs(tail=20).decode("utf-8", errors="replace")[-2000:]})
+            raise RuntimeError(f"Active route probes failed: {probe_results}; gateway diagnostics: {diagnostics}")
         hmi_reads = {}
         for target_id in ("route-plc", "route-modbus"):
             target = runtime_by_id[target_id]
             points = DEVICE_REGISTRY[target["device_type"]]().build_io_map(target)
             route = hmi["config"]["network_routes"][target_id]
-            hmi_reads[target_id] = hmi_operation(manager, scenario_id, "route-hmi", target, points, route)
+            hmi_reads[target_id] = hmi_operation(runtime_manager, scenario_id, "route-hmi", target, points, route)
         assert any(item["value"] is True for item in hmi_reads["route-plc"]), hmi_reads
         assert any(item["value"] is True for item in hmi_reads["route-modbus"]), hmi_reads
-        scada = next(item for item in manager._scenario_containers(scenario_id)
+        scada = next(item for item in runtime_manager._scenario_containers(scenario_id)
                      if (item.labels or {}).get("anvil.node_id") == "route-scada")
         rogue_route_check = scada.exec_run(
             ["python", "-c",
@@ -175,7 +193,7 @@ print(json.dumps({"quality":"good","s7_write":"passed","modbus_write":"passed","
         if result is None:
             service_logs = {
                 (item.labels or {}).get("anvil.node_id", item.name): item.logs(tail=30).decode("utf-8", errors="replace")
-                for item in manager._scenario_containers(scenario_id)
+                for item in runtime_manager._scenario_containers(scenario_id)
             }
             service_states = {
                 (item.labels or {}).get("anvil.node_id", item.name): {
@@ -183,7 +201,7 @@ print(json.dumps({"quality":"good","s7_write":"passed","modbus_write":"passed","
                     "networks": item.attrs.get("NetworkSettings", {}).get("Networks", {}),
                     "cmd": item.attrs.get("Config", {}).get("Cmd", []),
                 }
-                for item in manager._scenario_containers(scenario_id)
+                for item in runtime_manager._scenario_containers(scenario_id)
             }
             raise RuntimeError(f"SCADA routed protocol read/write failed: {last_output[-1200:]}; states={service_states}; logs={service_logs}")
         for target_id, address, value in (("route-plc", "DB1.DBX0.0", True), ("route-modbus", "coil:0", True)):
@@ -191,10 +209,10 @@ print(json.dumps({"quality":"good","s7_write":"passed","modbus_write":"passed","
             points = [item for item in DEVICE_REGISTRY[target["device_type"]]().build_io_map(target)
                       if item["address"] == address]
             route = hmi["config"]["network_routes"][target_id]
-            written = hmi_operation(manager, scenario_id, "route-hmi", target, points, route,
+            written = hmi_operation(runtime_manager, scenario_id, "route-hmi", target, points, route,
                                     address=address, value=value)
             assert written and written[0]["value"] is value, written
-        hmi_container = next(item for item in manager._scenario_containers(scenario_id)
+        hmi_container = next(item for item in runtime_manager._scenario_containers(scenario_id)
                              if (item.labels or {}).get("anvil.node_id") == "route-hmi")
         direct_check = hmi_container.exec_run(
             ["python", "-c",
@@ -234,7 +252,7 @@ print(json.dumps({"quality":"good","s7_write":"passed","modbus_write":"passed","
              generic_route["host"], str(generic_route["port"])], stdout=True, stderr=True)
         if latency_check.exit_code:
             raise AssertionError("Configured route latency was not observed: " + str(latency_check.output))
-        route_containers = [item for item in manager._scenario_containers(scenario_id)
+        route_containers = [item for item in runtime_manager._scenario_containers(scenario_id)
                             if (item.labels or {}).get("anvil.role") == "tcp-gateway"]
         route_networks = []
         for route_container in route_containers:
@@ -248,7 +266,7 @@ print(json.dumps({"quality":"good","s7_write":"passed","modbus_write":"passed","
                           "generic_tcp_route_latency": "40ms per direction verified by delayed Modbus/TCP response",
                           "gateway_networks": route_networks}))
     finally:
-        manager.stop(scenario_id)
+        runtime_manager.stop(scenario_id)
 
 
 if __name__ == "__main__":

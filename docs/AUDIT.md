@@ -75,7 +75,7 @@ PYTHONPATH=backend .venv/bin/python integration/modbus_rtu_smoke.py
 
 El endpoint `GET /api/scenarios/{id}/evidence-bundle.zip` empaqueta el manifiesto versionado, auditoría JSONL, hasta 1000 líneas recientes de logs por contenedor, CSV de todas las muestras SCADA persistidas y, si se proporciona `?capture_id=<uuid>`, una captura PCAP elegida. Está limitado a `admin` e `instructor`. El PCAP se detiene, exporta y elimina al incluirlo; sin `capture_id`, el ZIP no interactúa con capturas activas. El ZIP se transmite desde un buffer temporal con vuelco a disco para no retener el paquete completo en RAM. El generador limita el contenido descomprimido total a 1 GiB y responde HTTP 413 al excederlo; al seleccionar captura, esta ya se habrá consumido si el límite se supera durante el empaquetado.
 
-La respuesta incluye `X-Anvil-Manifest-SHA256`, el SHA-256 exacto de `manifest.json`. La interfaz lo muestra tras descargar el ZIP para que pueda guardarse por separado. La comprobación CLI `integration/verify_evidence_bundle.py ZIP --expected-manifest-sha256 HASH` puede validar ese hash más adelante. Para que aporte autenticidad, conserva/recibe el hash por un canal de confianza separado; el header recibido junto al ZIP solo permite detectar cambios posteriores, no sustituye firma digital.
+La respuesta incluye `X-Anvil-Manifest-SHA256`, el SHA-256 exacto de `manifest.json`. La interfaz lo muestra tras descargar el ZIP para que pueda guardarse por separado. La comprobación CLI `integration/verify_evidence_bundle.py ZIP --expected-manifest-sha256 HASH` puede validar ese hash más adelante. Para autenticar el manifiesto, la utilidad offline `integration/sign_evidence_bundle.py` produce una firma Ed25519 separada; claves y confianza se administran fuera del servidor. Consulta [Firma digital de evidencias](EVIDENCE_SIGNING.md). El header recibido junto al ZIP no autentica por sí solo al emisor.
 
 Las capturas pueden cubrir el enlace de un nodo seleccionado o el bridge interno de la zona. La captura de segmento requiere Docker Engine Linux con acceso al bridge; Docker Desktop/rootless no se han caracterizado. La descarga individual de auditoría, historial SCADA y PCAP sigue disponible.
 
@@ -132,7 +132,10 @@ en SQLite; solo después acusa el lote al runtime. Si se cae entre el commit y e
 acuse, la repetición se deduplica por ID durable de cola. Si el runtime informa
 que hubo descartes, Anvil incorpora `protocol.audit_queue_overflow` con el
 incremento observado. El contador indica pérdidas, pero no recupera el contenido
-descartado.
+descartado. Para la cola de muestras SCADA, el backend conserva el total observado
+por nodo y registra `scada.history_samples_dropped` ante incrementos o
+`scada.history_drop_counter_reset` si el contador del runtime disminuye. La vista
+histórica puede mostrar la pérdida aunque el SCADA ya no responda.
 
 La cola es la fuente de auditoría para contenedores que ya llevan esa etiqueta.
 Para runtimes S7/Modbus TCP antiguos sin cola, Anvil conserva el recolector de logs

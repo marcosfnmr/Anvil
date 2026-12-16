@@ -26,7 +26,8 @@ from models.audit import ScenarioAuditEvent  # noqa: E402
 from routes.scenarios import get_docker_manager  # noqa: E402
 from services.exercise_runtime import (_evaluate_objective, _sample_timed_objectives, _score_outcomes,
                                       _journaled_node_lifecycle, create_run, exercise_scheduler,
-                                      run_due_exercises, _detect_protocol_write_policy_violations)  # noqa: E402
+                                      run_due_exercises, _detect_protocol_write_policy_violations,
+                                      _update_progressive_objectives)  # noqa: E402
 from services.audit import record_audit_event  # noqa: E402
 from services.scenario_service import ScenarioService  # noqa: E402
 from services.scenario_leases import acquire_operation_lease, release_operation_lease  # noqa: E402
@@ -37,14 +38,24 @@ class ExerciseManager:
         self.running: dict[str, list[dict[str, str]]] = {}
         self.actions: list[tuple[str, str, str]] = []
         self.interceptions: dict[tuple[str, str], list[dict]] = {}
+        self.route_identities: dict[tuple[str, str], dict[str, str]] = {}
 
     def set_modbus_route_interception(self, scenario_id: str, route_node_id: str, rules: list[dict] | None) -> dict:
         key = (scenario_id, route_node_id)
         if rules is None:
             self.interceptions.pop(key, None)
             return {"ok": True, "active_rules": 0}
+        identity = self.route_identities.setdefault(key, {
+            "container_id": f"{route_node_id}-container-1", "started_at": "start-1",
+        })
         self.interceptions[key] = rules
-        return {"ok": True, "active_rules": len(rules)}
+        return {"ok": True, "active_rules": len(rules), "runtime_identity": dict(identity)}
+
+    def modbus_route_runtime_identity(self, scenario_id: str, route_node_id: str) -> dict[str, str]:
+        key = (scenario_id, route_node_id)
+        return self.route_identities.setdefault(key, {
+            "container_id": f"{route_node_id}-container-1", "started_at": "start-1",
+        })
 
     def deploy(self, scenario_id: str, subnet: str, devices: list[dict]) -> dict:
         del subnet
@@ -141,6 +152,202 @@ class ExerciseApiTests(unittest.TestCase):
             self.assertEqual(run.score, 100)
             self.assertTrue(run.passed)
         self.assertEqual(self.manager.actions, [(self.scenario_id, "plc-1", "stop")])
+
+    def test_active_exercise_reports_provisional_weighted_score_before_timeline_finishes(self) -> None:
+        self.assertEqual(self.client.post(f"/api/scenarios/{self.scenario_id}/deploy").status_code, 200)
+        definition = {
+            "name": "Provisional progress",
+            "events": [{"event_id": "later-stop", "at_seconds": 10, "kind": "node_lifecycle",
+                        "node_id": "plc-1", "action": "stop"}],
+            "objectives": [
+                {"objective_id": "detected", "description": "Observed event", "kind": "audit_event",
+                 "event_type": "exercise.test_signal", "weight": 3},
+                {"objective_id": "future", "description": "Future event", "kind": "audit_event",
+                 "event_type": "operator.future_signal", "weight": 2},
+                {"objective_id": "no-violation", "description": "No violation yet", "kind": "audit_event",
+                 "event_type": "operator.forbidden", "expectation": "absent", "weight": 1},
+            ],
+        }
+        created = self.client.post(f"/api/scenarios/{self.scenario_id}/exercises", json=definition)
+        self.assertEqual(created.status_code, 201, created.text)
+        exercise_id = created.json()["id"]
+        self.assertEqual(self.client.post(
+            f"/api/scenarios/{self.scenario_id}/exercises/{exercise_id}/start",
+        ).json()["status"], "running")
+        with Session(self.engine) as session:
+            run = session.get(ExerciseRun, exercise_id)
+            record_audit_event(session, self.scenario_id, "exercise.test_signal", {"source": "test"})
+            run_due_exercises(session, self.manager, now=run.started_at + timedelta(seconds=1))
+            session.refresh(run)
+            result = run.to_read_model()
+
+        self.assertEqual(result.status, "running")
+        self.assertEqual(result.next_event_index, 0)
+        self.assertEqual(result.score, 50)
+        self.assertIsNone(result.passed, "a provisional score must not finalize the exercise")
+        states = {item["objective_id"]: item["progress_state"] for item in result.objective_results}
+        self.assertEqual(states, {"detected": "met", "future": "pending", "no-violation": "pending"})
+
+    def test_fail_fast_point_threshold_terminates_before_due_same_tick_event(self) -> None:
+        self.assertEqual(self.client.post(f"/api/scenarios/{self.scenario_id}/deploy").status_code, 200)
+        definition = {
+            "name": "Forbidden PLC threshold",
+            "events": [{"event_id": "same-tick-stop", "at_seconds": 1,
+                        "kind": "node_lifecycle", "node_id": "plc-1", "action": "stop"}],
+            "objectives": [
+                {"objective_id": "overpressure", "description": "Pressure stays below limit",
+                 "kind": "point_value", "node_id": "plc-1", "address": "DB1.DBX0.0",
+                 "operator": "eq", "value": True, "expectation": "not_met", "fail_fast": True},
+                {"objective_id": "later-objective", "description": "Later audit", "kind": "audit_event",
+                 "event_type": "operator.future_event"},
+            ],
+        }
+        created = self.client.post(f"/api/scenarios/{self.scenario_id}/exercises", json=definition)
+        self.assertEqual(created.status_code, 201, created.text)
+        exercise_id = created.json()["id"]
+        self.client.post(f"/api/scenarios/{self.scenario_id}/exercises/{exercise_id}/start")
+        with Session(self.engine) as session:
+            run = session.get(ExerciseRun, exercise_id)
+            with patch("services.exercise_runtime.read_plc_values", return_value={
+                "values": [{"address": "DB1.DBX0.0", "value": True}],
+            }):
+                run_due_exercises(session, self.manager, now=run.started_at + timedelta(seconds=1))
+            session.refresh(run)
+            result = run.to_read_model()
+
+        self.assertEqual(result.status, "failed")
+        self.assertFalse(result.passed)
+        self.assertEqual(result.score, 0)
+        self.assertEqual(self.manager.actions, [])
+        self.assertTrue(result.objective_results[0]["terminated_run"])
+        self.assertEqual(result.objective_results[1]["status"], "not_evaluated")
+
+    def test_negative_point_objective_fails_when_protocol_quality_is_not_good(self) -> None:
+        self.assertEqual(self.client.post(f"/api/scenarios/{self.scenario_id}/deploy").status_code, 200)
+        definition = {
+            "name": "Require trustworthy absence",
+            "objectives": [{
+                "objective_id": "valve-stays-closed", "description": "Valve never opens",
+                "kind": "point_value", "node_id": "plc-1", "address": "DB1.DBX0.0",
+                "operator": "eq", "value": True, "expectation": "not_met",
+            }],
+        }
+        created = self.client.post(f"/api/scenarios/{self.scenario_id}/exercises", json=definition)
+        self.assertEqual(created.status_code, 201, created.text)
+        exercise_id = created.json()["id"]
+        self.assertEqual(self.client.post(
+            f"/api/scenarios/{self.scenario_id}/exercises/{exercise_id}/start",
+        ).status_code, 200)
+        with Session(self.engine) as session:
+            run = session.get(ExerciseRun, exercise_id)
+            with patch("services.exercise_runtime.read_plc_values", return_value={
+                "values": [{
+                    "address": "DB1.DBX0.0", "value": True,
+                    "communication": {"quality": "stale"},
+                }],
+            }):
+                run_due_exercises(session, self.manager, now=run.started_at + timedelta(milliseconds=250))
+            session.refresh(run)
+            result = run.to_read_model()
+
+        self.assertEqual(result.status, "failed")
+        self.assertFalse(result.passed)
+        self.assertFalse(result.objective_results[0]["condition_met"])
+        self.assertEqual(result.objective_results[0]["quality"], "stale")
+        self.assertFalse(result.objective_results[0]["passed"])
+
+    def test_fail_fast_stops_later_due_event_after_an_earlier_event_causes_violation(self) -> None:
+        from services.exercise_runtime import create_run
+
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            scenario.status = "running"
+            scenario.field_objects_json = json.dumps([{
+                "object_id": "valve", "name": "Valve", "type": "valve",
+            }])
+            session.add(scenario)
+            session.commit()
+            definition = ExerciseDefinition.model_validate({
+                "name": "Stop after forbidden fault",
+                "events": [
+                    {"event_id": "inject-fault", "at_seconds": 1, "kind": "field_control",
+                     "object_id": "valve", "fault": True},
+                    {"event_id": "stop-plc", "at_seconds": 1, "kind": "node_lifecycle",
+                     "node_id": "plc-1", "action": "stop"},
+                ],
+                "objectives": [{
+                    "objective_id": "no-fault", "description": "Valve must not fault",
+                    "kind": "field_value", "object_id": "valve", "property": "fault",
+                    "operator": "eq", "value": True, "expectation": "not_met", "fail_fast": True,
+                }],
+            })
+            run = create_run(session, self.scenario_id, definition)
+            started = datetime.now(timezone.utc)
+            run.status = "running"
+            run.started_at = started
+            session.add(run)
+            session.commit()
+            healthy = {"objects": [{"object_id": "valve", "fault": False}]}
+            faulted = {"objects": [{"object_id": "valve", "fault": True}]}
+            with patch("services.field_operations.field_operation", side_effect=[
+                healthy, faulted, faulted,
+            ]):
+                run_due_exercises(session, self.manager, now=started + timedelta(seconds=1))
+            session.refresh(run)
+            result = run.to_read_model()
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.next_event_index, 1)
+        self.assertEqual(self.manager.actions, [])
+        self.assertTrue(result.objective_results[0]["terminated_run"])
+        self.assertEqual(result.event_results[0]["event_id"], "inject-fault")
+
+    def test_fail_fast_field_trend_terminates_on_a_complete_forbidden_window(self) -> None:
+        self.assertEqual(self.client.post(f"/api/scenarios/{self.scenario_id}/deploy").status_code, 200)
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            scenario.field_objects_json = json.dumps([{
+                "object_id": "tank-1", "name": "Tanque", "type": "tank",
+                "capacity_liters": 1000, "initial_level_liters": 400,
+            }])
+            session.add(scenario)
+            session.commit()
+        definition = {
+            "name": "Forbidden rising level",
+            "events": [{"event_id": "future-stop", "at_seconds": 10,
+                        "kind": "node_lifecycle", "node_id": "plc-1", "action": "stop"}],
+            "objectives": [
+                {"objective_id": "rapid-rise", "description": "Level must not rise rapidly",
+                 "kind": "field_trend", "object_id": "tank-1", "property": "volume_liters",
+                 "direction": "rising", "window_seconds": 2, "minimum_delta": 50,
+                 "expectation": "not_met", "fail_fast": True},
+            ],
+        }
+        created = self.client.post(f"/api/scenarios/{self.scenario_id}/exercises", json=definition)
+        self.assertEqual(created.status_code, 201, created.text)
+        exercise_id = created.json()["id"]
+        self.client.post(f"/api/scenarios/{self.scenario_id}/exercises/{exercise_id}/start")
+        with Session(self.engine) as session:
+            run = session.get(ExerciseRun, exercise_id)
+            start = run.started_at
+            run.objective_tracking_json = json.dumps({"rapid-rise": {"kind": "field_trend", "samples": [
+                {"at": (start - timedelta(seconds=2)).isoformat(), "value": 100.0},
+                {"at": (start - timedelta(seconds=1)).isoformat(), "value": 160.0},
+            ]}})
+            session.add(run)
+            session.commit()
+            with patch("services.field_operations.field_operation", return_value={
+                "objects": [{"object_id": "tank-1", "volume_liters": 220.0}],
+            }):
+                run_due_exercises(session, self.manager, now=start + timedelta(milliseconds=300))
+            session.refresh(run)
+            result = run.to_read_model()
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.score, 0)
+        self.assertTrue(result.objective_results[0]["condition_met"])
+        self.assertTrue(result.objective_results[0]["terminated_run"])
+        self.assertEqual(self.manager.actions, [])
 
     def test_protocol_write_event_requires_enabled_station_and_declared_route(self) -> None:
         from models.scenario import ScenarioCreate
@@ -269,12 +476,90 @@ class ExerciseApiTests(unittest.TestCase):
             self.assertIn((scenario_id, "__anvil_route_participant-modbus"), self.manager.interceptions)
             self.assertEqual([item["function_code"] for item in self.manager.interceptions[
                 (scenario_id, "__anvil_route_participant-modbus")]], [3, 6, 16, 15, 5, 22, 23, 23, 1, 2])
+            run_started_at = run.started_at
+        route_key = (scenario_id, "__anvil_route_participant-modbus")
+        self.manager.interceptions.pop(route_key)
+        self.manager.route_identities[route_key] = {
+            "container_id": "gateway-restarted", "started_at": "start-2",
+        }
+        with Session(self.engine) as session:
+            run = session.get(ExerciseRun, exercise_id)
+            run_due_exercises(session, self.manager, now=run_started_at + timedelta(seconds=2))
+            session.refresh(run)
+            self.assertEqual(run.status, "running")
+            self.assertEqual(len(self.manager.interceptions[route_key]), 10)
+            recoveries = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+                ScenarioAuditEvent.event_type == "security.modbus_interception_recovered",
+            )).all()
+            self.assertEqual(len(recoveries), 1)
+            run_due_exercises(session, self.manager, now=run_started_at + timedelta(seconds=3))
+            repeated_recoveries = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == scenario_id,
+                ScenarioAuditEvent.event_type == "security.modbus_interception_recovered",
+            )).all()
+            self.assertEqual(len(repeated_recoveries), 1)
         cancelled = self.client.post(f"/api/scenarios/{scenario_id}/exercises/{exercise_id}/cancel")
         self.assertEqual(cancelled.status_code, 200, cancelled.text)
         self.assertEqual(cancelled.json()["status"], "cancelled")
         self.assertNotIn((scenario_id, "__anvil_route_participant-modbus"), self.manager.interceptions)
         events = self.client.get(f"/api/scenarios/{scenario_id}/audit-events").json()["events"]
         self.assertGreaterEqual(sum(item["event_type"] == "security.modbus_interception" for item in events), 2)
+
+    def test_modbus_interception_duration_expires_on_exercise_clock(self) -> None:
+        payload = ScenarioCreate.model_validate({
+            "name": "Timed Modbus interception",
+            "network": {"subnet": "172.30.29.0/24", "zones": [
+                {"zone_id": "control", "name": "Control", "purdue_level": "L1", "subnet": "172.30.29.0/25"},
+                {"zone_id": "participant", "name": "Participant", "purdue_level": "L2", "subnet": "172.30.29.128/25"},
+            ]},
+            "devices": [
+                {"node_id": "modbus", "device_type": "modbus-tcp", "name": "Modbus",
+                 "ip": "172.30.29.10", "zone_id": "control", "config": {"unit_id": 7,
+                     "points": [{"type": "holding_register", "name": "pressure", "address": 4}]}},
+                {"node_id": "participant", "device_type": "attacker-station", "name": "Participant",
+                 "ip": "172.30.29.138", "zone_id": "participant",
+                 "config": {"role": "attacker", "summary": "Timed test", "participant_access_enabled": True}},
+            ],
+            "network_routes": [{"route_id": "participant-modbus", "source_node_id": "participant",
+                                "target_node_id": "modbus", "protocol": "tcp", "tcp_port": 502}],
+        })
+        with Session(self.engine) as session:
+            scenario = ScenarioService(session).create(payload)
+            scenario_id = str(scenario.id)
+        self.assertEqual(self.client.post(f"/api/scenarios/{scenario_id}/deploy").status_code, 200)
+        definition = {"name": "Bounded interception", "events": [{
+            "event_id": "tamper", "at_seconds": 0, "kind": "modbus_interception",
+            "route_id": "participant-modbus", "action": "set", "duration_seconds": 5,
+            "rules": [{"rule_id": "pressure-swap", "unit_id": 7, "function_code": 3,
+                       "address": 4, "replacement_value": 65000}],
+        }]}
+        created = self.client.post(f"/api/scenarios/{scenario_id}/exercises", json=definition)
+        self.assertEqual(created.status_code, 201, created.text)
+        exercise_id = created.json()["id"]
+        started = self.client.post(f"/api/scenarios/{scenario_id}/exercises/{exercise_id}/start")
+        self.assertEqual(started.status_code, 200, started.text)
+        with Session(self.engine) as session:
+            run = session.get(ExerciseRun, exercise_id)
+            started_at = run.started_at
+            run_due_exercises(session, self.manager, now=started_at + timedelta(seconds=1))
+            self.assertIn((scenario_id, "__anvil_route_participant-modbus"), self.manager.interceptions)
+            run.paused_duration_seconds = 60
+            session.add(run)
+            session.commit()
+            run_due_exercises(session, self.manager, now=started_at + timedelta(seconds=64))
+            self.assertIn((scenario_id, "__anvil_route_participant-modbus"), self.manager.interceptions)
+            run_due_exercises(session, self.manager, now=started_at + timedelta(seconds=65))
+            self.assertNotIn((scenario_id, "__anvil_route_participant-modbus"), self.manager.interceptions)
+            session.refresh(run)
+            results = json.loads(run.event_results_json)
+            self.assertEqual(run.status, "completed")
+            self.assertEqual([item["result"]["action"] for item in results
+                              if item.get("kind") == "modbus_interception"], ["set", "clear"])
+            self.assertEqual(results[-1]["result"]["source"], "duration")
+        events = self.client.get(f"/api/scenarios/{scenario_id}/audit-events").json()["events"]
+        self.assertTrue(any(item["event_type"] == "security.modbus_interception"
+                            and item["details"].get("source") == "exercise-duration" for item in events))
 
     def test_modbus_interception_rejects_unmatched_route_register_and_missing_clear(self) -> None:
         payload = ScenarioCreate.model_validate({
@@ -306,6 +591,18 @@ class ExerciseApiTests(unittest.TestCase):
             "name": "Uncleared", "events": [base_event],
         })
         self.assertEqual(missing_clear.status_code, 422, missing_clear.text)
+        timed_set = {**base_event, "event_id": "timed-set", "duration_seconds": 3}
+        timed = self.client.post(f"/api/scenarios/{scenario_id}/exercises", json={
+            "name": "Bounded without explicit clear", "events": [timed_set],
+        })
+        self.assertEqual(timed.status_code, 201, timed.text)
+        timed_with_clear = self.client.post(f"/api/scenarios/{scenario_id}/exercises", json={
+            "name": "Conflicting clear", "events": [timed_set,
+                {"event_id": "later-clear", "at_seconds": 4, "kind": "modbus_interception",
+                 "route_id": "participant-modbus", "action": "clear"}],
+        })
+        self.assertEqual(timed_with_clear.status_code, 422, timed_with_clear.text)
+        self.assertIn("clears an inactive interception", timed_with_clear.text)
         same_second_clear = self.client.post(f"/api/scenarios/{scenario_id}/exercises", json={
             "name": "Zero duration", "events": [base_event,
                 {"event_id": "clear-now", "at_seconds": 0, "kind": "modbus_interception",
@@ -865,6 +1162,94 @@ class ExerciseApiTests(unittest.TestCase):
             )).all()}
             self.assertTrue({"scenario.network_route_interrupted", "scenario.network_route_restored"} <= event_types)
 
+            timed_definition = ExerciseDefinition.model_validate({
+                "name": "Restauración automática de ruta",
+                "events": [{"event_id": "timed-cut", "at_seconds": 0,
+                            "kind": "network_route", "route_id": "scada-plc",
+                            "action": "interrupt", "duration_seconds": 4}],
+            })
+            timed_run = create_run(session, scenario_id, timed_definition)
+            timed_start = datetime.now(timezone.utc)
+            timed_run.status = "running"
+            timed_run.started_at = timed_start
+            session.add(timed_run)
+            session.commit()
+            run_due_exercises(session, self.manager, now=timed_start + timedelta(seconds=1))
+            session.refresh(timed_run)
+            self.assertEqual(timed_run.status, "running")
+            self.assertEqual(self.manager.actions[-1],
+                             (scenario_id, "__anvil_route_scada-plc", "stop"))
+            run_due_exercises(session, self.manager, now=timed_start + timedelta(seconds=3))
+            session.refresh(timed_run)
+            self.assertEqual(timed_run.status, "running")
+            run_due_exercises(session, self.manager, now=timed_start + timedelta(seconds=4))
+            session.refresh(timed_run)
+            self.assertEqual(timed_run.status, "completed")
+            self.assertEqual(self.manager.actions[-1],
+                             (scenario_id, "__anvil_route_scada-plc", "start"))
+            self.assertTrue(any(item.get("kind") == "network_route"
+                                and item.get("result", {}).get("source") == "duration"
+                                for item in json.loads(timed_run.event_results_json)))
+            self.assertTrue(any(event.event_type == "scenario.network_route_restored"
+                                and json.loads(event.details_json).get("source") == "exercise-duration"
+                                for event in session.exec(select(ScenarioAuditEvent).where(
+                                    ScenarioAuditEvent.scenario_id == scenario_id,
+                                )).all()))
+
+            cancel_definition = ExerciseDefinition.model_validate({
+                "name": "Cancelar corte temporal",
+                "events": [{"event_id": "cancel-cut", "at_seconds": 0,
+                            "kind": "network_route", "route_id": "scada-plc",
+                            "action": "interrupt", "duration_seconds": 30}],
+            })
+            cancel_run = create_run(session, scenario_id, cancel_definition)
+            cancel_run.status = "running"
+            cancel_run.started_at = datetime.now(timezone.utc)
+            session.add(cancel_run)
+            session.commit()
+            run_due_exercises(session, self.manager, now=cancel_run.started_at + timedelta(seconds=1))
+            session.refresh(cancel_run)
+            self.assertEqual(cancel_run.status, "running")
+            self.assertEqual(self.manager.actions[-1],
+                             (scenario_id, "__anvil_route_scada-plc", "stop"))
+            cancelled = self.client.post(
+                f"/api/scenarios/{scenario_id}/exercises/{cancel_run.id}/cancel",
+            )
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            self.assertEqual(cancelled.json()["status"], "cancelled")
+            self.assertEqual(self.manager.actions[-1],
+                             (scenario_id, "__anvil_route_scada-plc", "start"))
+
+            failure_definition = ExerciseDefinition.model_validate({
+                "name": "Restaurar corte tras fallo",
+                "events": [
+                    {"event_id": "failure-cut", "at_seconds": 0,
+                     "kind": "network_route", "route_id": "scada-plc",
+                     "action": "interrupt", "duration_seconds": 30},
+                    {"event_id": "failure-stop", "at_seconds": 0,
+                     "kind": "node_lifecycle", "node_id": "target", "action": "stop"},
+                ],
+            })
+            failure_run = create_run(session, scenario_id, failure_definition)
+            failure_run.status = "running"
+            failure_run.started_at = datetime.now(timezone.utc)
+            session.add(failure_run)
+            session.commit()
+            original_lifecycle = self.manager.node_lifecycle
+
+            def fail_target_lifecycle(sid: str, node_id: str, action: str) -> dict[str, str]:
+                if node_id == "target":
+                    raise RuntimeError("injected lifecycle failure")
+                return original_lifecycle(sid, node_id, action)
+
+            with patch.object(self.manager, "node_lifecycle", side_effect=fail_target_lifecycle):
+                run_due_exercises(session, self.manager,
+                                  now=failure_run.started_at + timedelta(seconds=1))
+            session.refresh(failure_run)
+            self.assertEqual(failure_run.status, "failed")
+            self.assertEqual(self.manager.actions[-1],
+                             (scenario_id, "__anvil_route_scada-plc", "start"))
+
     def test_timeline_rejects_undeclared_network_route(self) -> None:
         definition = ExerciseDefinition.model_validate({"name": "Ruta no declarada", "events": [{
             "event_id": "cut", "at_seconds": 0, "kind": "network_route", "route_id": "outside", "action": "interrupt",
@@ -872,6 +1257,41 @@ class ExerciseApiTests(unittest.TestCase):
         with Session(self.engine) as session:
             with self.assertRaisesRegex(ValueError, "unknown or disabled network route"):
                 create_run(session, self.scenario_id, definition)
+
+    def test_duration_bound_route_interrupt_rejects_explicit_restore(self) -> None:
+        created = self.client.post("/api/scenarios", json={
+            "name": "Timed route validation", "network": {"subnet": "172.30.21.0/24", "zones": [
+                {"zone_id": "control", "name": "Control", "purdue_level": "L1", "subnet": "172.30.21.0/25"},
+                {"zone_id": "operations", "name": "Operations", "purdue_level": "L2", "subnet": "172.30.21.128/25"},
+            ]},
+            "devices": [
+                {"node_id": "source", "device_type": "scada", "name": "SCADA",
+                 "ip": "172.30.21.130", "zone_id": "operations",
+                 "config": {"target_node_ids": "target", "poll_interval_ms": 500}},
+                {"node_id": "target", "device_type": "plc-s7", "name": "Target",
+                 "ip": "172.30.21.10", "zone_id": "control", "config": {"components": []}},
+            ],
+            "network_routes": [{"route_id": "scada-plc", "source_node_id": "source",
+                                "target_node_id": "target", "protocol": "s7", "enabled": True}],
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        scenario_id = created.json()["id"]
+        definition = ExerciseDefinition.model_validate({
+            "name": "Conflicting route duration", "events": [
+                {"event_id": "cut", "at_seconds": 0, "kind": "network_route",
+                 "route_id": "scada-plc", "action": "interrupt", "duration_seconds": 3},
+                {"event_id": "restore", "at_seconds": 4, "kind": "network_route",
+                 "route_id": "scada-plc", "action": "restore"},
+            ],
+        })
+        with Session(self.engine) as session:
+            with self.assertRaisesRegex(ValueError, "cannot explicitly restore a duration-bound"):
+                create_run(session, scenario_id, definition)
+        with self.assertRaises(ValidationError):
+            ExerciseDefinition.model_validate({"name": "Invalid restore duration", "events": [{
+                "event_id": "restore", "at_seconds": 1, "kind": "network_route",
+                "route_id": "scada-plc", "action": "restore", "duration_seconds": 3,
+            }]})
 
     def test_read_only_point_cannot_be_scheduled_for_writing(self) -> None:
         read_only = next(point for point in self.client.get(f"/api/scenarios/{self.scenario_id}/io-map").json()["points"]
@@ -897,6 +1317,7 @@ class ExerciseApiTests(unittest.TestCase):
             scenario.field_objects_json = json.dumps([
                 {"object_id": "tank", "name": "Tank", "type": "tank", "capacity_liters": 1000},
                 {"object_id": "pump", "name": "Pump", "type": "pump"},
+                {"object_id": "valve", "name": "Valve", "type": "valve"},
                 {"object_id": "level", "name": "Level", "type": "analog_sensor", "min_value": 0, "max_value": 100},
             ])
             session.add(scenario)
@@ -910,10 +1331,14 @@ class ExerciseApiTests(unittest.TestCase):
                      "object_id": "tank", "leak_flow_lpm": 8.0},
                     {"event_id": "jam-pump", "at_seconds": 0, "kind": "field_control",
                      "object_id": "pump", "fault": True},
+                    {"event_id": "jam-valve", "at_seconds": 0, "kind": "field_control",
+                     "object_id": "valve", "fault": True},
                     {"event_id": "fault-level", "at_seconds": 0, "kind": "field_control",
                      "object_id": "level", "fault": True},
                     {"event_id": "restore-pump", "at_seconds": 2, "kind": "field_control",
                      "object_id": "pump", "fault": False},
+                    {"event_id": "restore-valve", "at_seconds": 2, "kind": "field_control",
+                     "object_id": "valve", "fault": False},
                     {"event_id": "restore-level", "at_seconds": 2, "kind": "field_control",
                      "object_id": "level", "fault": False},
                     {"event_id": "restore-leak", "at_seconds": 2, "kind": "field_control",
@@ -933,21 +1358,22 @@ class ExerciseApiTests(unittest.TestCase):
                 run_due_exercises(session, self.manager, now=start)
                 session.refresh(run)
                 self.assertEqual(run.status, "running")
-                self.assertEqual(run.next_event_index, 4)
+                self.assertEqual(run.next_event_index, 5)
                 self.assertEqual(control.call_args_list[0].args[2:], ("control", {"object_id": "tank", "demand_flow_lpm": 15.0}))
                 self.assertEqual(control.call_args_list[1].args[3], {"object_id": "tank", "leak_flow_lpm": 8.0})
                 run_due_exercises(session, self.manager, now=start + timedelta(seconds=3))
                 session.refresh(run)
                 self.assertEqual(run.status, "completed")
-                self.assertEqual(run.next_event_index, 8)
-                self.assertEqual(control.call_args_list[4].args[3], {"object_id": "pump", "fault": False})
-                self.assertEqual(control.call_args_list[5].args[3], {"object_id": "level", "fault": False})
-                self.assertEqual(control.call_args_list[6].args[3], {"object_id": "tank", "leak_flow_lpm": 0.0})
+                self.assertEqual(run.next_event_index, 10)
+                self.assertEqual(control.call_args_list[5].args[3], {"object_id": "pump", "fault": False})
+                self.assertEqual(control.call_args_list[6].args[3], {"object_id": "valve", "fault": False})
+                self.assertEqual(control.call_args_list[7].args[3], {"object_id": "level", "fault": False})
+                self.assertEqual(control.call_args_list[8].args[3], {"object_id": "tank", "leak_flow_lpm": 0.0})
             audit = session.exec(select(ScenarioAuditEvent).where(
                 ScenarioAuditEvent.scenario_id == self.scenario_id,
                 ScenarioAuditEvent.event_type == "operator.field_control",
             )).all()
-            self.assertEqual(len(audit), 8)
+            self.assertEqual(len(audit), 10)
             self.assertEqual(json.loads(audit[0].details_json)["source"], "exercise")
 
     def test_field_control_event_rejects_incompatible_target_and_empty_action(self) -> None:
@@ -976,8 +1402,8 @@ class ExerciseApiTests(unittest.TestCase):
                 "event_id": "fault-alarm", "at_seconds": 0, "kind": "field_control",
                 "object_id": "alarm", "fault": True,
             }]})
-            with self.assertRaisesRegex(ValueError, "actuator or process sensor"):
-                create_run(session, self.scenario_id, invalid)
+            accepted_alarm_fault = create_run(session, self.scenario_id, invalid)
+            self.assertEqual(accepted_alarm_fault.status, "ready")
             invalid_null = ExerciseDefinition.model_validate({"name": "null fault", "events": [{
                 "event_id": "fault-null", "at_seconds": 0, "kind": "field_control",
                 "object_id": "alarm", "fault": None,
@@ -996,6 +1422,30 @@ class ExerciseApiTests(unittest.TestCase):
             }]})
             with self.assertRaisesRegex(ValueError, "only change leakage on a tank"):
                 create_run(session, self.scenario_id, invalid_leak)
+
+    def test_alarm_fault_is_available_to_exercise_value_and_sequence_objectives(self) -> None:
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            scenario.field_objects_json = json.dumps([
+                {"object_id": "alarm", "name": "High level alarm", "type": "alarm"},
+            ])
+            session.add(scenario)
+            session.commit()
+            definition = ExerciseDefinition.model_validate({
+                "name": "Alarm failure and recovery",
+                "objectives": [
+                    {"objective_id": "alarm-fault", "description": "Alarm has a fault",
+                     "kind": "field_value", "object_id": "alarm", "property": "fault",
+                     "operator": "eq", "value": True},
+                    {"objective_id": "alarm-recovery", "description": "Alarm fault clears",
+                     "kind": "field_sequence", "steps": [
+                         {"object_id": "alarm", "property": "fault", "operator": "eq", "value": True},
+                         {"object_id": "alarm", "property": "fault", "operator": "eq", "value": False},
+                     ]},
+                ],
+            })
+            run = create_run(session, self.scenario_id, definition)
+            self.assertEqual(run.status, "ready")
 
     def test_events_must_be_sorted_and_ids_unique(self) -> None:
         with self.assertRaisesRegex(ValueError, "ordered"):
@@ -1246,6 +1696,210 @@ class ExerciseApiTests(unittest.TestCase):
                 "object_id": "tank", "property": "volume_liters", "direction": "rising", "window_seconds": 301,
             }]})
 
+    def test_process_telemetry_is_available_to_exercise_objectives(self) -> None:
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            scenario.field_objects_json = json.dumps([
+                {"object_id": "tank-process", "name": "Process tank", "type": "tank",
+                 "capacity_liters": 1000, "initial_level_liters": 500},
+                {"object_id": "reactor-process", "name": "Reactor", "type": "reactor"},
+                {"object_id": "pipe-process", "name": "Pipe", "type": "pipe"},
+                {"object_id": "splitter-process", "name": "Splitter", "type": "flow_splitter"},
+                {"object_id": "mixer-process", "name": "Mixer", "type": "flow_mixer"},
+            ])
+            session.add(scenario)
+            session.commit()
+            definition = ExerciseDefinition.model_validate({
+                "name": "Thermal and overflow response",
+                "objectives": [
+                    {"objective_id": "temperature", "description": "Tank temperature is safe",
+                     "kind": "field_value", "object_id": "tank-process",
+                     "property": "temperature_c", "operator": "lt", "value": 80},
+                    {"objective_id": "overflow", "description": "Overflow remains bounded",
+                     "kind": "field_trend", "object_id": "tank-process",
+                     "property": "overflow_liters", "direction": "stable",
+                     "window_seconds": 2, "minimum_delta": 1},
+                    {"objective_id": "concentration", "description": "Reactor concentration is safe",
+                     "kind": "field_value", "object_id": "reactor-process",
+                     "property": "concentration_mg_l", "operator": "lt", "value": 100},
+                    {"objective_id": "pipe-loss", "description": "Pipe loss stays below limit",
+                     "kind": "field_trend", "object_id": "pipe-process",
+                     "property": "pressure_drop_kpa", "direction": "stable",
+                     "window_seconds": 2, "minimum_delta": 2},
+                    {"objective_id": "sequence", "description": "Heat precedes overflow",
+                     "kind": "field_sequence", "steps": [
+                         {"object_id": "tank-process", "property": "temperature_c",
+                          "operator": "gte", "value": 20},
+                         {"object_id": "tank-process", "property": "overflow_lpm", "operator": "gt", "value": 0},
+                         {"object_id": "splitter-process", "property": "process_out_a", "operator": "gt", "value": 0},
+                         {"object_id": "mixer-process", "property": "process_in_b", "operator": "gt", "value": 0},
+                     ]},
+                ],
+            })
+
+            # Exercise creation runs the same object/property compatibility
+            # checks used by the API, as well as parsing the public schema.
+            run = create_run(session, self.scenario_id, definition)
+            self.assertEqual(run.status, "ready")
+            self.assertEqual(len(run.to_read_model().definition.objectives), 5)
+            runtime_snapshot = {"objects": [
+                {"object_id": "tank-process", "temperature_c": 45.0,
+                 "overflow_liters": 12.0, "overflow_lpm": 3.0},
+                {"object_id": "reactor-process", "concentration_mg_l": 40.0},
+            ]}
+            with patch("services.field_operations.field_operation", return_value=runtime_snapshot):
+                for objective, expected in zip(definition.objectives, (45.0, None, 40.0, None, None)):
+                    if expected is None:
+                        continue
+                    result = _evaluate_objective(
+                        session, self.manager, scenario,
+                        objective.model_dump(mode="json"), datetime.now(timezone.utc),
+                    )
+                    self.assertEqual(result["actual"], expected)
+                    self.assertTrue(result["passed"])
+
+    def test_forbidden_field_condition_remains_failed_after_value_recovers(self) -> None:
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            scenario.field_objects_json = json.dumps([{
+                "object_id": "tank-forbidden", "name": "Tank", "type": "tank",
+                "capacity_liters": 1000, "initial_level_liters": 500,
+            }])
+            session.add(scenario)
+            session.commit()
+            definition = ExerciseDefinition.model_validate({
+                "name": "Avoid high level", "events": [{
+                    "event_id": "later", "at_seconds": 3, "kind": "field_control",
+                    "object_id": "tank-forbidden", "demand_flow_lpm": 0,
+                }], "objectives": [{
+                    "objective_id": "level-limit", "description": "Never exceed 700 L",
+                    "kind": "field_value", "object_id": "tank-forbidden",
+                    "property": "volume_liters", "operator": "gt", "value": 700,
+                    "expectation": "not_met",
+                }],
+            })
+            run = create_run(session, self.scenario_id, definition)
+            start = datetime.now(timezone.utc)
+            observed = {"value": 750}
+
+            def snapshot(_manager, _scenario_id):
+                return {"objects": [{
+                    "object_id": "tank-forbidden", "volume_liters": observed["value"],
+                }]}
+
+            with patch("services.field_operations.field_operation", side_effect=snapshot):
+                self.assertTrue(_update_progressive_objectives(
+                    session, self.manager, scenario, definition, run, start,
+                ))
+                observed["value"] = 650
+                self.assertTrue(_update_progressive_objectives(
+                    session, self.manager, scenario, definition, run, start + timedelta(seconds=1),
+                ))
+                session.refresh(run)
+                tracking = json.loads(run.objective_tracking_json)
+                result = _evaluate_objective(
+                    session, self.manager, scenario, definition.objectives[0].model_dump(mode="json"),
+                    start, now=start + timedelta(seconds=2), tracking=tracking,
+                )
+
+            self.assertFalse(result["condition_met"], "the current value has recovered")
+            self.assertTrue(result["forbidden_observed"])
+            self.assertFalse(result["passed"], "a transient forbidden condition must remain a failure")
+
+    def test_forbidden_point_condition_remains_failed_after_output_recovers(self) -> None:
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            definition = ExerciseDefinition.model_validate({
+                "name": "Avoid energized output", "events": [{
+                    "event_id": "later", "at_seconds": 3, "kind": "node_lifecycle",
+                    "node_id": "plc-1", "action": "stop",
+                }], "objectives": [{
+                    "objective_id": "valve-off", "description": "Output must remain off",
+                    "kind": "point_value", "node_id": "plc-1", "address": "DB1.DBX0.0",
+                    "operator": "eq", "value": True, "expectation": "not_met",
+                }],
+            })
+            run = create_run(session, self.scenario_id, definition)
+            start = datetime.now(timezone.utc)
+            state = {"value": True}
+
+            def point_snapshot(*_args):
+                return {"values": [{"address": "DB1.DBX0.0", "value": state["value"]}]}
+
+            with patch("services.exercise_runtime.read_plc_values", side_effect=point_snapshot):
+                self.assertTrue(_update_progressive_objectives(
+                    session, self.manager, scenario, definition, run, start,
+                ))
+                state["value"] = False
+                self.assertTrue(_update_progressive_objectives(
+                    session, self.manager, scenario, definition, run, start + timedelta(seconds=1),
+                ))
+                session.refresh(run)
+                result = _evaluate_objective(
+                    session, self.manager, scenario, definition.objectives[0].model_dump(mode="json"),
+                    start, now=start + timedelta(seconds=2),
+                    tracking=json.loads(run.objective_tracking_json),
+                )
+
+            self.assertFalse(result["condition_met"])
+            self.assertTrue(result["forbidden_observed"])
+            self.assertFalse(result["passed"])
+
+    def test_forbidden_trend_remains_failed_after_window_moves_past_it(self) -> None:
+        with Session(self.engine) as session:
+            scenario = session.get(ScenarioRecord, self.scenario_id)
+            scenario.field_objects_json = json.dumps([{
+                "object_id": "tank-trend-forbidden", "name": "Tank", "type": "tank",
+                "capacity_liters": 1000, "initial_level_liters": 500,
+            }])
+            session.add(scenario)
+            session.commit()
+            definition = ExerciseDefinition.model_validate({
+                "name": "Avoid fast level rise", "events": [{
+                    "event_id": "later", "at_seconds": 4, "kind": "field_control",
+                    "object_id": "tank-trend-forbidden", "demand_flow_lpm": 0,
+                }], "objectives": [{
+                    "objective_id": "rapid-rise", "description": "Level must not rise rapidly",
+                    "kind": "field_trend", "object_id": "tank-trend-forbidden",
+                    "property": "volume_liters", "direction": "rising", "window_seconds": 2,
+                    "minimum_delta": 10, "expectation": "not_met",
+                }],
+            })
+            run = create_run(session, self.scenario_id, definition)
+            start = datetime.now(timezone.utc)
+            run.objective_tracking_json = json.dumps({"rapid-rise": {"kind": "field_trend", "samples": [
+                {"at": (start - timedelta(seconds=2)).isoformat(), "value": 100.0},
+                {"at": start.isoformat(), "value": 120.0},
+            ]}})
+            session.add(run)
+            session.commit()
+
+            def snapshot(_manager, _scenario_id):
+                return {"objects": [{
+                    "object_id": "tank-trend-forbidden", "volume_liters": 120.0,
+                }]}
+
+            with patch("services.field_operations.field_operation", side_effect=snapshot):
+                self.assertTrue(_update_progressive_objectives(
+                    session, self.manager, scenario, definition, run, start,
+                ))
+                for elapsed in (1, 2):
+                    current = start + timedelta(seconds=elapsed)
+                    _sample_timed_objectives(session, self.manager, scenario, definition, run, current)
+                    self.assertTrue(_update_progressive_objectives(
+                        session, self.manager, scenario, definition, run, current,
+                    ))
+                session.refresh(run)
+                result = _evaluate_objective(
+                    session, self.manager, scenario, definition.objectives[0].model_dump(mode="json"),
+                    start, now=start + timedelta(seconds=2),
+                    tracking=json.loads(run.objective_tracking_json),
+                )
+
+            self.assertFalse(result["condition_met"], "the active window has flattened")
+            self.assertTrue(result["forbidden_observed"])
+            self.assertFalse(result["passed"])
+
     def test_field_trend_supports_rising_falling_and_stable_directions(self) -> None:
         with Session(self.engine) as session:
             scenario = session.get(ScenarioRecord, self.scenario_id)
@@ -1350,6 +2004,24 @@ class ExerciseApiTests(unittest.TestCase):
             ExerciseDefinition.model_validate({"name": "Too few steps", "objectives": [{**base, "steps": base["steps"][:1]}]})
         with self.assertRaises(ValidationError):
             ExerciseDefinition.model_validate({"name": "Too many steps", "objectives": [{**base, "steps": base["steps"] * 9}]})
+
+    def test_process_fail_fast_requires_a_forbidden_expectation(self) -> None:
+        objective_variants = (
+            ("point_value", {"node_id": "plc", "address": "DB1.DBX0.0"}, {"operator": "eq", "value": True}),
+            ("field_value", {"object_id": "valve", "property": "state"}, {"operator": "eq", "value": True}),
+            ("field_trend", {"object_id": "tank", "property": "volume_liters"},
+             {"direction": "rising", "window_seconds": 2}),
+            ("field_sequence", {}, {"steps": [
+                {"object_id": "valve", "property": "state", "operator": "eq", "value": True},
+                {"object_id": "valve", "property": "state", "operator": "eq", "value": False},
+            ]}),
+        )
+        for kind, target, condition in objective_variants:
+            objective = {"objective_id": f"{kind}-alarm", "description": "Forbidden threshold",
+                         "kind": kind, **target, **condition,
+                         "expectation": "met", "fail_fast": True}
+            with self.subTest(kind=kind), self.assertRaises(ValidationError):
+                ExerciseDefinition.model_validate({"name": "Invalid fail fast", "objectives": [objective]})
 
     def test_timed_s7_point_objective_resets_when_condition_breaks(self) -> None:
         self.client.post(f"/api/scenarios/{self.scenario_id}/deploy")

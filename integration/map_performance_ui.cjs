@@ -116,24 +116,31 @@ async function main() {
     const p95RenderMs = sortedSamples[Math.ceil(sortedSamples.length * 0.95) - 1];
 
     // Verify the rendered inventory and the core navigation/selection interactions.
+    const interactionSamples = { selection: [], zoom: [], pan: [], drag: [] };
     for (const type of ["node-plc-s7", "node-modbus-tcp", "node-hmi", "node-scada", "node-gateway"]) {
       assert.equal(await page.locator(`.drawflow-node.${type}`).count(), Math.ceil(nodeCount / 5), `Expected rendered ${type} nodes`);
     }
     const firstNode = page.locator(".drawflow-node").first();
-    const firstNodeId = await firstNode.locator(".device-node-title small").textContent();
+    const firstNodeName = await firstNode.locator(".device-node-title strong").textContent();
+    let interactionStarted = Date.now();
     await firstNode.click();
-    await page.waitForFunction((id) => document.querySelector("#inspector")?.textContent.includes(id), firstNodeId.trim());
+    await page.waitForFunction((name) => document.querySelector(".drawflow-node.selected")
+      && document.querySelector('#inspector [data-device-field="name"]')?.value === name, firstNodeName.trim());
+    interactionSamples.selection.push(Date.now() - interactionStarted);
 
     const viewport = page.locator("#drawflow");
     const zoomLabel = page.locator("[data-map-zoom]");
     const beforeZoom = await zoomLabel.textContent();
+    interactionStarted = Date.now();
     await page.locator("[data-zoom-in]").click();
     await page.waitForFunction((previous) => document.querySelector("[data-map-zoom]")?.textContent !== previous, beforeZoom);
+    interactionSamples.zoom.push(Date.now() - interactionStarted);
     const zoomed = await zoomLabel.textContent();
     assert.notEqual(zoomed, beforeZoom, "Zoom control did not update the map view");
 
     const viewportBox = await viewport.boundingBox();
     const beforePan = await viewport.locator(".drawflow").evaluate((element) => element.style.transform);
+    interactionStarted = Date.now();
     await page.mouse.move(viewportBox.x + 30, viewportBox.y + 30);
     await page.keyboard.down("Space");
     await page.mouse.down();
@@ -141,14 +148,48 @@ async function main() {
     await page.mouse.up();
     await page.keyboard.up("Space");
     const afterPan = await viewport.locator(".drawflow").evaluate((element) => element.style.transform);
+    interactionSamples.pan.push(Date.now() - interactionStarted);
     assert.notEqual(afterPan, beforePan, "Space+drag did not pan the map");
+
+    // Moving an editable device must update the custom Ethernet SVG links as
+    // well as the node position, including while the pointer is still moving.
+    const draggedIndex = Math.floor(nodeCount / 2);
+    const draggedNode = page.locator(".drawflow-node").nth(draggedIndex);
+    const beforePosition = await draggedNode.evaluate((node) => ({ left: node.style.left, top: node.style.top }));
+    const affectedLinks = [
+      page.locator(".map-link.ethernet").nth(draggedIndex - 1).locator("path"),
+      page.locator(".map-link.ethernet").nth(draggedIndex).locator("path"),
+    ];
+    const beforePaths = await Promise.all(affectedLinks.map((link) => link.getAttribute("d")));
+    const headerBox = await draggedNode.locator(".device-node-header").boundingBox();
+    interactionStarted = Date.now();
+    await page.mouse.move(headerBox.x + headerBox.width / 2, headerBox.y + headerBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(headerBox.x + headerBox.width / 2 + 70,
+      headerBox.y + headerBox.height / 2 + 45, { steps: 8 });
+    await page.waitForFunction(({ index, initialPosition, initialPaths }) => {
+      const node = document.querySelectorAll(".drawflow-node")[index];
+      const links = document.querySelectorAll(".map-link.ethernet path");
+      return node && (node.style.left !== initialPosition.left || node.style.top !== initialPosition.top)
+        && links[index - 1]?.getAttribute("d") !== initialPaths[0]
+        && links[index]?.getAttribute("d") !== initialPaths[1];
+    }, { index: draggedIndex, initialPosition: beforePosition, initialPaths: beforePaths },
+    { timeout: renderLimitMs });
+    await page.mouse.up();
+    interactionSamples.drag.push(Date.now() - interactionStarted);
+    const afterPosition = await draggedNode.evaluate((node) => ({ left: node.style.left, top: node.style.top }));
+    assert.notDeepEqual(afterPosition, beforePosition, "Dragging a device did not change its canvas position");
+    for (const [interaction, samples] of Object.entries(interactionSamples)) {
+      assert(samples.every((duration) => duration <= renderLimitMs),
+        `${interaction} interaction exceeded ${renderLimitMs} ms: ${samples.join(", ")}`);
+    }
     assert.equal(await page.locator(".drawflow-node").count(), nodeCount, "Navigation unexpectedly changed device count");
     assert.equal(await page.locator(".map-link.ethernet").count(), nodeCount - 1, "Navigation unexpectedly changed link count");
 
     assert.deepEqual(consoleErrors, [], `Browser console errors: ${consoleErrors.join("; ")}`);
     assert.deepEqual(failedRequests, [], `Failed browser requests: ${failedRequests.join("; ")}`);
     assert.deepEqual(errors, [], `Browser JavaScript errors: ${errors.join("; ")}`);
-    console.log(`PASS: rendered mixed inventory (${nodeCount} nodes, ${nodeCount - 1} links) ${renderRuns} times in Chromium ${browserVersion}; median ${medianRenderMs} ms, p95 ${p95RenderMs} ms, max ${Math.max(...renderSamples)} ms; selection, zoom and pan work; no browser/request errors.`);
+    console.log(`PASS: rendered mixed inventory (${nodeCount} nodes, ${nodeCount - 1} links) ${renderRuns} times in Chromium ${browserVersion}; render median ${medianRenderMs} ms, p95 ${p95RenderMs} ms, max ${Math.max(...renderSamples)} ms; interaction ms ${JSON.stringify(interactionSamples)} (limit ${renderLimitMs} ms); selection, zoom and pan work; dragging a node updates both neighboring Ethernet links; no browser/request errors.`);
   } finally {
     if (scenarioId) {
       try {

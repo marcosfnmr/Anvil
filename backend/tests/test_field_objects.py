@@ -14,13 +14,77 @@ from sqlalchemy import inspect
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from models.scenario import ScenarioCreate, ScenarioRecord
-from models.field import AnalogField, FlowSplitterField, VariableSpeedDriveField, TankField, ProcessConnection, field_ports, process_ports, validate_process_connections
+from models.field import AnalogField, FlowMixerField, FlowSplitterField, HeaterField, PipeField, PumpField, ReactorField, VariableSpeedDriveField, TankField, ProcessConnection, field_ports, process_ports, validate_process_connections
 from models.db import create_db_and_tables
 from sqlmodel import Session
 import test_api as api_tests
 
 
 class FieldModelTests(unittest.TestCase):
+    def test_required_process_and_field_component_types_are_configurable(self):
+        payload = api_tests.ScenarioApiTests.payload()
+        required_types = {
+            "digital_input", "alarm", "motor", "valve", "proportional_valve",
+            "analog_sensor", "pump", "variable_speed_drive", "tank", "pipe",
+            "flow_splitter", "flow_mixer", "heater", "reactor",
+        }
+        payload["field_objects"] = [
+            {"object_id": f"field-{index}", "type": kind, "name": kind}
+            for index, kind in enumerate(sorted(required_types))
+        ]
+
+        scenario = ScenarioCreate.model_validate(payload)
+
+        self.assertEqual({item.type for item in scenario.field_objects}, required_types)
+
+    def test_pipe_darcy_weisbach_geometry_is_bounded_and_legacy_defaults_stay_nominal(self):
+        legacy = PipeField.model_validate({
+            "object_id": "legacy-pipe", "type": "pipe", "name": "Legacy pipe",
+        })
+        self.assertEqual(legacy.loss_model, "nominal")
+        self.assertEqual(legacy.diameter_mm, 50)
+        self.assertEqual(legacy.elevation_change_m, 0)
+        self.assertEqual(legacy.minor_loss_coefficient, 0)
+        pipe = PipeField.model_validate({
+            "object_id": "geometry-pipe", "type": "pipe", "name": "Geometry pipe",
+            "loss_model": "darcy_weisbach", "diameter_mm": 80,
+            "length_m": 120, "roughness_mm": 0.15, "elevation_change_m": 12.5,
+            "minor_loss_coefficient": 3.2,
+        })
+        self.assertEqual(pipe.loss_model, "darcy_weisbach")
+        self.assertEqual(pipe.elevation_change_m, 12.5)
+        self.assertEqual(pipe.minor_loss_coefficient, 3.2)
+        for update in (
+            {"roughness_mm": 80},
+            {"diameter_mm": 0},
+            {"length_m": 0},
+            {"max_flow_lpm": 1000001},
+            {"elevation_change_m": -10001},
+            {"elevation_change_m": float("nan")},
+            {"minor_loss_coefficient": -0.01},
+            {"minor_loss_coefficient": 1000001},
+            {"minor_loss_coefficient": float("nan")},
+        ):
+            invalid = pipe.model_dump() | update
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                PipeField.model_validate(invalid)
+
+    def test_flow_mixer_loss_is_optional_bounded_and_legacy_compatible(self):
+        legacy = FlowMixerField.model_validate({
+            "object_id": "legacy-mixer", "type": "flow_mixer", "name": "Legacy",
+        })
+        self.assertEqual(legacy.pressure_drop_kpa, 0)
+        self.assertEqual(legacy.reference_flow_lpm, 100)
+        configured = FlowMixerField.model_validate({
+            **legacy.model_dump(), "pressure_drop_kpa": 20, "reference_flow_lpm": 50,
+        })
+        self.assertEqual(configured.pressure_drop_kpa, 20)
+        self.assertEqual(configured.reference_flow_lpm, 50)
+        for update in ({"pressure_drop_kpa": -1}, {"pressure_drop_kpa": float("nan")},
+                       {"reference_flow_lpm": 0}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                FlowMixerField.model_validate(configured.model_dump() | update)
+
     @staticmethod
     def payload():
         payload = api_tests.ScenarioApiTests.payload()
@@ -90,6 +154,58 @@ class FieldModelTests(unittest.TestCase):
         }]
         scenario = ScenarioCreate.model_validate(payload)
         self.assertEqual(scenario.signal_connections[0].target.port, "command")
+
+    def test_heater_is_a_bounded_bool_actuator_with_a_kilowatt_process_link(self):
+        heater = HeaterField.model_validate({
+            "object_id": "heater-1", "type": "heater", "name": "Calentador",
+            "max_power_kw": 8.5, "response_seconds": 2,
+        })
+        self.assertEqual({port["port"]: (port["data_type"], port["unit"])
+                          for port in field_ports(heater)}, {
+            "command": ("BOOL", ""), "state": ("BOOL", ""),
+            "heat": ("REAL", "kW"), "fault": ("BOOL", ""),
+        })
+        self.assertEqual(process_ports(heater)[0]["unit"], "kW")
+        tank = TankField.model_validate({"object_id": "tank-1", "type": "tank", "name": "Depósito"})
+        link = ProcessConnection.model_validate({
+            "connection_id": "heater-tank",
+            "source": {"object_id": "heater-1", "port": "heat"},
+            "target": {"object_id": "tank-1", "port": "heat_input"},
+        })
+        validate_process_connections([heater, tank], [link])
+        for invalid in (0, -1, 100001, float("nan")):
+            with self.subTest(power=invalid), self.assertRaises(ValueError):
+                HeaterField.model_validate({"object_id": "heater-1", "type": "heater",
+                                            "name": "Calentador", "max_power_kw": invalid})
+
+    def test_heater_s7_command_power_feedback_and_tank_process_ports_validate(self):
+        payload = api_tests.ScenarioApiTests.payload()
+        payload["devices"][0]["config"]["components"] = [
+            {"type": "io_channel", "channel_id": "heat-command", "name": "Marcha calentador",
+             "db": 1, "direction": "output", "data_type": "BOOL"},
+            {"type": "io_channel", "channel_id": "heat-feedback", "name": "Potencia calentador",
+             "db": 1, "direction": "input", "data_type": "REAL", "unit": "kW"},
+        ]
+        payload["field_objects"] = [
+            {"object_id": "heater", "type": "heater", "name": "Calentador", "max_power_kw": 8},
+            {"object_id": "tank", "type": "tank", "name": "Depósito"},
+        ]
+        payload["signal_connections"] = [
+            {"connection_id": "heat-command-link",
+             "source": {"kind": "device", "node_id": "plc-1", "channel_id": "heat-command", "address": "DB1.DBX0.0"},
+             "target": {"kind": "field", "object_id": "heater", "port": "command"}},
+            {"connection_id": "heat-feedback-link",
+             "source": {"kind": "field", "object_id": "heater", "port": "heat"},
+             "target": {"kind": "device", "node_id": "plc-1", "channel_id": "heat-feedback", "address": "DB1.DBD4"}},
+        ]
+        payload["process_connections"] = [{
+            "connection_id": "heat-process-link",
+            "source": {"object_id": "heater", "port": "heat"},
+            "target": {"object_id": "tank", "port": "heat_input"},
+        }]
+        scenario = ScenarioCreate.model_validate(payload)
+        self.assertEqual(len(scenario.signal_connections), 2)
+        self.assertEqual(scenario.process_connections[0].target.port, "heat_input")
 
     def test_network_connections_are_same_zone_descriptive_links(self):
         payload = api_tests.ScenarioApiTests.payload()
@@ -212,6 +328,115 @@ class FieldModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ScenarioCreate.model_validate(invalid)
 
+    def test_process_measurement_sensors_can_tap_flow_without_creating_branches(self):
+        payload = self.payload()
+        payload["field_objects"] = [
+            {"object_id": "pump", "type": "pump", "name": "Pump", "unit": "L/min"},
+            {"object_id": "pipe", "type": "pipe", "name": "Pipe", "max_flow_lpm": 25},
+            {"object_id": "tank", "type": "tank", "name": "Tank", "outlet_flow_lpm": 10},
+            {"object_id": "valve", "type": "valve", "name": "Outlet valve"},
+            {"object_id": "pipe-meter", "type": "analog_sensor", "name": "Pipe flow",
+             "unit": "L/min", "simulation": {"mode": "process"}},
+            {"object_id": "tank-meter", "type": "analog_sensor", "name": "Tank flow",
+             "unit": "L/min", "simulation": {"mode": "process"}},
+        ]
+        payload["signal_connections"] = []
+        payload["process_connections"] = [
+            {"connection_id": "pump-pipe", "source": {"object_id": "pump", "port": "flow"},
+             "target": {"object_id": "pipe", "port": "process_in"}},
+            {"connection_id": "pipe-tank", "source": {"object_id": "pipe", "port": "process_out"},
+             "target": {"object_id": "tank", "port": "inlet"}},
+            {"connection_id": "pipe-meter", "source": {"object_id": "pipe", "port": "process_out"},
+             "target": {"object_id": "pipe-meter", "port": "measurement"}},
+            {"connection_id": "tank-valve", "source": {"object_id": "tank", "port": "outlet"},
+             "target": {"object_id": "valve", "port": "process_in"}},
+            {"connection_id": "tank-meter", "source": {"object_id": "tank", "port": "outlet"},
+             "target": {"object_id": "tank-meter", "port": "measurement"}},
+        ]
+
+        scenario = ScenarioCreate.model_validate(payload)
+        self.assertEqual(len(scenario.process_connections), 5)
+
+    def test_reactor_validates_parameters_and_process_ports(self):
+        reactor = ReactorField.model_validate({"object_id": "reactor", "type": "reactor", "name": "Reactor"})
+        self.assertEqual(reactor.volume_liters, 1000)
+        self.assertEqual([port["port"] for port in process_ports(reactor)],
+                         ["process_in", "process_out", "concentration"])
+        for invalid in (
+            {"volume_liters": 0}, {"initial_concentration_mg_l": -1},
+            {"feed_concentration_mg_l": -1}, {"reaction_rate_per_min": -0.1},
+            {"reaction_rate_per_min": float("nan")},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ReactorField.model_validate({"object_id": "reactor", "type": "reactor",
+                                             "name": "Reactor", **invalid})
+        payload = self.payload()
+        payload["field_objects"] = [
+            {"object_id": "pump", "type": "pump", "name": "Feed", "initial_state": True,
+             "response_seconds": 0, "flow_min": 50, "flow_max": 100},
+            {"object_id": "reactor", "type": "reactor", "name": "Reactor"},
+            {"object_id": "tank", "type": "tank", "name": "Receiver"},
+            {"object_id": "meter", "type": "analog_sensor", "name": "Concentration",
+             "unit": "mg/L", "simulation": {"mode": "process"}},
+        ]
+        payload["signal_connections"] = []
+        payload["process_connections"] = [
+            {"connection_id": "feed", "source": {"object_id": "pump", "port": "flow"},
+             "target": {"object_id": "reactor", "port": "process_in"}},
+            {"connection_id": "product", "source": {"object_id": "reactor", "port": "process_out"},
+             "target": {"object_id": "tank", "port": "inlet"}},
+            {"connection_id": "analysis", "source": {"object_id": "reactor", "port": "concentration"},
+             "target": {"object_id": "meter", "port": "measurement"}},
+        ]
+        self.assertEqual(len(ScenarioCreate.model_validate(payload).process_connections), 3)
+
+    def test_pump_suction_port_validates_a_closed_tank_loop(self):
+        pump = PumpField.model_validate({"object_id": "pump", "type": "pump", "name": "Pump"})
+        self.assertEqual([port["port"] for port in process_ports(pump)],
+                         ["suction", "flow", "pressure"])
+        payload = self.payload()
+        payload["field_objects"] = [
+            pump.model_dump(),
+            {"object_id": "tank", "type": "tank", "name": "Tank"},
+            {"object_id": "suction-pipe", "type": "pipe", "name": "Suction"},
+            {"object_id": "discharge-pipe", "type": "pipe", "name": "Discharge"},
+        ]
+        payload["signal_connections"] = []
+        payload["process_connections"] = [
+            {"connection_id": "tank-suction", "source": {"object_id": "tank", "port": "outlet"},
+             "target": {"object_id": "suction-pipe", "port": "process_in"}},
+            {"connection_id": "suction-pump", "source": {"object_id": "suction-pipe", "port": "process_out"},
+             "target": {"object_id": "pump", "port": "suction"}},
+            {"connection_id": "pump-discharge", "source": {"object_id": "pump", "port": "flow"},
+             "target": {"object_id": "discharge-pipe", "port": "process_in"}},
+            {"connection_id": "discharge-tank", "source": {"object_id": "discharge-pipe", "port": "process_out"},
+             "target": {"object_id": "tank", "port": "inlet"}},
+        ]
+        self.assertEqual(len(ScenarioCreate.model_validate(payload).process_connections), 4)
+
+    def test_tank_thermal_parameters_and_temperature_sensor_connection(self):
+        tank = TankField.model_validate({"object_id": "tank", "type": "tank", "name": "Tank",
+                                         "initial_temperature_c": 80, "ambient_temperature_c": 20,
+                                         "heat_loss_rate_per_min": 0.1})
+        self.assertEqual(tank.initial_temperature_c, 80)
+        self.assertEqual(next(p for p in process_ports(tank) if p["port"] == "temperature")["unit"], "°C")
+        with self.assertRaises(ValueError):
+            TankField.model_validate({"object_id": "tank", "type": "tank", "name": "Tank",
+                                      "initial_temperature_c": -300})
+        payload = self.payload()
+        payload["field_objects"] = [
+            {"object_id": "tank", "type": "tank", "name": "Tank", "initial_temperature_c": 80},
+            {"object_id": "temperature", "type": "analog_sensor", "name": "Temperature",
+             "unit": "°C", "simulation": {"mode": "process"}},
+        ]
+        payload["signal_connections"] = []
+        payload["process_connections"] = [{
+            "connection_id": "tank-temperature",
+            "source": {"object_id": "tank", "port": "temperature"},
+            "target": {"object_id": "temperature", "port": "measurement"},
+        }]
+        self.assertEqual(len(ScenarioCreate.model_validate(payload).process_connections), 1)
+
     def test_pipe_is_a_configurable_flow_limiter_in_the_process_topology(self):
         payload = self.payload()
         payload["field_objects"] = [
@@ -235,11 +460,56 @@ class FieldModelTests(unittest.TestCase):
         invalid["field_objects"][1]["max_flow_lpm"] = 0
         with self.assertRaises(ValueError):
             ScenarioCreate.model_validate(invalid)
-
         invalid = copy.deepcopy(payload)
         invalid["field_objects"][1]["pressure_drop_kpa"] = -0.1
         with self.assertRaises(ValueError):
             ScenarioCreate.model_validate(invalid)
+
+    def test_valve_pressure_loss_is_nonnegative_and_defaults_to_zero(self):
+        payload = self.payload()
+        payload["field_objects"] = [
+            {"object_id": "valve", "type": "valve", "name": "On/off valve"},
+            {"object_id": "control-valve", "type": "proportional_valve", "name": "Control valve"},
+        ]
+        payload["signal_connections"] = []
+        payload["process_connections"] = []
+        configured = ScenarioCreate.model_validate(payload)
+        self.assertEqual(configured.field_objects[0].pressure_drop_kpa, 0)
+        self.assertEqual(configured.field_objects[1].pressure_drop_kpa, 0)
+        valve_ports = {port["port"] for port in process_ports(configured.field_objects[0])}
+        self.assertIn("pressure", valve_ports)
+
+        for actuator in (
+            {"object_id": "motor", "type": "motor", "name": "Motor"},
+            {"object_id": "pump", "type": "pump", "name": "Pump"},
+        ):
+            with self.subTest(actuator=actuator["type"]), self.assertRaises(ValueError):
+                ScenarioCreate.model_validate({
+                    **self.payload(), "field_objects": [{**actuator, "pressure_drop_kpa": 1}],
+                    "signal_connections": [], "process_connections": [],
+                })
+
+        for object_index in (0, 1):
+            invalid = copy.deepcopy(payload)
+            invalid["field_objects"][object_index]["pressure_drop_kpa"] = -0.1
+            with self.subTest(object_index=object_index), self.assertRaises(ValueError):
+                ScenarioCreate.model_validate(invalid)
+
+    def test_pump_curve_is_configurable_and_defaults_to_legacy_constant_head(self):
+        payload = self.payload()
+        payload["field_objects"] = [{"object_id": "pump", "type": "pump", "name": "Pump"}]
+        payload["signal_connections"] = []
+        payload["process_connections"] = []
+        default_model = ScenarioCreate.model_validate(payload)
+        self.assertEqual(default_model.field_objects[0].curve_model, "constant_head")
+
+        payload["field_objects"][0]["curve_model"] = "quadratic"
+        configured = ScenarioCreate.model_validate(payload)
+        self.assertEqual(configured.field_objects[0].curve_model, "quadratic")
+
+        payload["field_objects"][0]["curve_model"] = "linear"
+        with self.assertRaises(ValueError):
+            ScenarioCreate.model_validate(payload)
 
     def test_process_connection_cycles_remain_valid_for_runtime_compatibility(self):
         payload = self.payload()
@@ -290,9 +560,17 @@ class FieldModelTests(unittest.TestCase):
             "split_ratio_pct": 35,
         })
         self.assertEqual(splitter.split_ratio_pct, 35)
+        self.assertEqual(splitter.split_mode, "ratio")
         self.assertEqual([port["port"] for port in process_ports(splitter)], [
             "process_in", "process_out_a", "process_out_b", "pressure",
         ])
+        pressure_balanced = FlowSplitterField.model_validate({
+            **splitter.model_dump(), "split_mode": "pressure_balanced",
+        })
+        self.assertEqual(pressure_balanced.split_mode, "pressure_balanced")
+        invalid_mode = splitter.model_dump() | {"split_mode": "automatic"}
+        with self.assertRaises(ValueError):
+            FlowSplitterField.model_validate(invalid_mode)
         invalid = splitter.model_dump()
         invalid["split_ratio_pct"] = 101
         with self.assertRaises(ValueError):
@@ -444,6 +722,8 @@ class FieldModelTests(unittest.TestCase):
         })
         for item in payload["field_objects"]:
             item["zone_id"] = "field"
+        payload["field_objects"][1]["zone_id"] = "control"
+        payload["field_runtime"] = {"zone_id": "field"}
         payload["field_objects"].append({"object_id": "sensor-2", "type": "analog_sensor", "name": "Sensor 2", "zone_id": "field"})
         with self.assertRaisesRegex(ValueError, "declare its explicit field gateway route"):
             ScenarioCreate.model_validate(payload)
@@ -469,11 +749,15 @@ class FieldModelTests(unittest.TestCase):
         scenario = ScenarioCreate.model_validate(payload)
         runtime = ScenarioService._build_runtime_devices(scenario)
         field_runtime = next(item for item in runtime if item["device_type"] == "field-runtime")
-        self.assertEqual(field_runtime["config"]["contract_version"], 1)
+        self.assertEqual(field_runtime["config"]["contract_version"], 2)
+        self.assertEqual(field_runtime["config"]["cycle_ms"], 100)
+        self.assertEqual(field_runtime["config"]["bridge_timeout_ms"], 2000)
+        self.assertEqual(field_runtime["config"]["synchronization_timeout_ms"], 50)
         gateways = [item for item in runtime if item["device_type"] == "tcp-gateway"]
         gateway = gateways[0]
         plc = next(item for item in runtime if item["node_id"] == "plc-1")
         self.assertEqual(field_runtime["zone_id"], "field")
+        self.assertEqual(field_runtime["config"]["runtime_zone_id"], "field")
         self.assertEqual(gateway["config"]["protocol"], "field-http")
         self.assertEqual(gateway["config"]["target_node_id"], "__anvil_field__")
         self.assertEqual(gateway["config"]["target_port"], 8765)
@@ -482,6 +766,7 @@ class FieldModelTests(unittest.TestCase):
         self.assertNotEqual(gateways[0]["ip"], gateways[1]["ip"])
         self.assertNotEqual(gateways[0]["config"]["target_interface_ip"], gateways[1]["config"]["target_interface_ip"])
         self.assertIn(f"http://{gateway['ip']}:{gateway['config']['listen_port']}/exchange", plc["config"]["field_bridge"]["url"])
+        self.assertEqual(plc["config"]["field_bridge"]["stale_timeout_ms"], 2000)
         from services.compose_export import build_compose_bundle
         archive = zipfile.ZipFile(io.BytesIO(build_compose_bundle("fieldroute0000001", scenario, runtime)))
         compose = yaml.safe_load(archive.read("docker-compose.yml"))
@@ -493,6 +778,28 @@ class FieldModelTests(unittest.TestCase):
         mixed["signal_connections"][0]["route_enabled"] = False
         with self.assertRaisesRegex(ValueError, "must share the same gateway route state"):
             ScenarioCreate.model_validate(mixed)
+
+    def test_field_runtime_timing_is_scenario_configurable_and_bounded(self):
+        from services.scenario_service import ScenarioService
+        payload = self.payload()
+        payload["field_runtime"] = {"cycle_ms": 250, "bridge_timeout_ms": 1250,
+                                     "synchronization_timeout_ms": 125}
+        scenario = ScenarioCreate.model_validate(payload)
+        runtime = ScenarioService._build_runtime_devices(scenario)
+        field_runtime = next(item for item in runtime if item["device_type"] == "field-runtime")
+        plc = next(item for item in runtime if item["node_id"] == "plc-1")
+        self.assertEqual(field_runtime["config"]["cycle_ms"], 250)
+        self.assertEqual(field_runtime["config"]["bridge_timeout_ms"], 1250)
+        self.assertEqual(field_runtime["config"]["synchronization_timeout_ms"], 125)
+        self.assertEqual(plc["config"]["field_bridge"]["stale_timeout_ms"], 1250)
+        for setting, value in (("cycle_ms", 9), ("cycle_ms", 5001),
+                               ("bridge_timeout_ms", 99), ("bridge_timeout_ms", 60001),
+                               ("synchronization_timeout_ms", 0), ("synchronization_timeout_ms", 5001),
+                               ("cycle_ms", True)):
+            invalid = copy.deepcopy(payload)
+            invalid["field_runtime"][setting] = value
+            with self.subTest(setting=setting, value=value), self.assertRaises(ValueError):
+                ScenarioCreate.model_validate(invalid)
 
     def test_hmi_and_s7_links_cannot_cross_purdue_zones_without_a_route(self):
         payload = api_tests.ScenarioApiTests.payload()
@@ -735,6 +1042,20 @@ class FieldModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incompatible signal types"):
             ScenarioCreate.model_validate(payload)
 
+    def test_modbus_discrete_input_cannot_be_used_as_actuator_command(self):
+        payload = self.payload()
+        payload["devices"].append({
+            "node_id": "modbus-1", "device_type": "modbus-tcp", "name": "Modbus",
+            "ip": "172.30.10.11", "config": {"points": [
+                {"type": "discrete_input", "name": "Read only state"},
+            ]},
+        })
+        payload["signal_connections"][0]["source"] = {
+            "kind": "device", "node_id": "modbus-1", "address": "discrete_input:0",
+        }
+        with self.assertRaisesRegex(ValueError, "actuator commands require a writable device point"):
+            ScenarioCreate.model_validate(payload)
+
     def test_boolean_field_input_compiles_to_modbus_discrete_input_binding(self):
         payload = self.payload()
         payload["devices"] = [{
@@ -791,7 +1112,19 @@ class FieldApiTests(unittest.TestCase):
         return response.json()
 
     def test_crud_export_import_and_clone_preserve_objects(self):
-        created = self.create()
+        payload = FieldModelTests.payload()
+        payload["field_objects"].append({
+            "object_id": "elevated-pipe", "type": "pipe", "name": "Tubería elevada",
+            "elevation_change_m": 7.25, "minor_loss_coefficient": 4.5,
+        })
+        payload["field_runtime"] = {"cycle_ms": 250, "bridge_timeout_ms": 1250,
+                                     "synchronization_timeout_ms": 125}
+        response = self.client.post("/api/scenarios", json=payload)
+        self.assertEqual(response.status_code, 201, response.text)
+        created = response.json()
+        pipe = next(item for item in created["field_objects"] if item["object_id"] == "elevated-pipe")
+        self.assertEqual(pipe["elevation_change_m"], 7.25)
+        self.assertEqual(pipe["minor_loss_coefficient"], 4.5)
         scenario_id = created["id"]
         exported = self.client.get(f"/api/scenarios/{scenario_id}/export").json()
         self.assertEqual(exported["format"], "anvil-scenario")
@@ -801,7 +1134,7 @@ class FieldApiTests(unittest.TestCase):
         clone = self.client.post(f"/api/scenarios/{scenario_id}/clone", json={})
         for response in (imported, clone):
             self.assertEqual(response.status_code, 201, response.text)
-            for key in ("field_objects", "signal_connections", "process_connections"):
+            for key in ("field_objects", "signal_connections", "process_connections", "field_runtime"):
                 self.assertEqual(response.json()[key], created[key])
         exported_scenario["name"] = "Updated"
         updated = self.client.put(f"/api/scenarios/{scenario_id}", json=exported_scenario)
@@ -809,11 +1142,15 @@ class FieldApiTests(unittest.TestCase):
         self.assertEqual(updated.json()["field_objects"], created["field_objects"])
 
     def test_legacy_client_save_preserves_fields_and_revalidates_links(self):
-        created = self.create()
+        source = FieldModelTests.payload()
+        source["field_runtime"] = {"cycle_ms": 300, "bridge_timeout_ms": 3000,
+                                   "synchronization_timeout_ms": 75}
+        created = self.client.post("/api/scenarios", json=source).json()
         payload = api_tests.ScenarioApiTests.payload()
         response = self.client.put(f'/api/scenarios/{created["id"]}', json=payload)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["field_objects"], created["field_objects"])
+        self.assertEqual(response.json()["field_runtime"], created["field_runtime"])
         payload["devices"][0]["config"]["components"] = [{"type": "valve", "name": "only-valve"}]
         response = self.client.put(f'/api/scenarios/{created["id"]}', json=payload)
         self.assertEqual(response.status_code, 422, response.text)
@@ -919,6 +1256,55 @@ class FieldApiTests(unittest.TestCase):
             "object_id": "tank", "demand_flow_lpm": 12.0, "leak_flow_lpm": 4.0,
         })
 
+    def test_live_alarm_fault_control_is_forwarded_and_audited(self):
+        payload = api_tests.ScenarioApiTests.payload()
+        payload.update({
+            "field_objects": [{"object_id": "alarm", "type": "alarm", "name": "High level alarm",
+                               "initial_state": True}],
+            "signal_connections": [], "process_connections": [],
+        })
+        created = self.client.post("/api/scenarios", json=payload).json()
+        scenario_id = created["id"]
+        self.assertEqual(self.client.post(f"/api/scenarios/{scenario_id}/deploy").status_code, 200)
+        with patch("routes.scenarios.field_operation", return_value={"objects": []}) as operation:
+            response = self.client.post(f"/api/scenarios/{scenario_id}/field/alarm/control", json={
+                "fault": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        operation.assert_called_once_with(
+            self.manager, scenario_id, "control", {"object_id": "alarm", "fault": True},
+        )
+        events = self.client.get(f"/api/scenarios/{scenario_id}/audit-events").json()["events"]
+        event = next(item for item in events if item["event_type"] == "operator.field_control")
+        self.assertEqual(event["details"], {"object_id": "alarm", "fault": True})
+
+    def test_field_values_api_preserves_runtime_diagnostics(self):
+        created = self.create()
+        scenario_id = created["id"]
+        deployed = self.client.post(f"/api/scenarios/{scenario_id}/deploy")
+        self.assertEqual(deployed.status_code, 200, deployed.text)
+        snapshot = {
+            "objects": [], "connections": [], "process_connections": [],
+            "process_solver": {
+                "mode": "iterative", "converged": False,
+                "iterations": 5, "iteration_limit": 5,
+            },
+            "process_cycle": {
+                "period_ms": 100, "cycles": 12, "overruns": 1,
+                "skipped_slots": 2, "last_duration_ms": 260.0,
+                "max_duration_ms": 260.0,
+            },
+            "plc_synchronization": {
+                "synchronized": False, "expected_nodes": 2,
+                "received_nodes": 1, "wait_ms": 20,
+            },
+        }
+        with patch("routes.scenarios.field_operation", return_value=snapshot) as operation:
+            response = self.client.get(f"/api/scenarios/{scenario_id}/field/values")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), snapshot)
+        operation.assert_called_once_with(self.manager, scenario_id)
+
     def test_empty_plc_and_automatic_channels(self):
         payload = api_tests.ScenarioApiTests.payload()
         payload["devices"][0]["config"]["components"] = []
@@ -1000,6 +1386,25 @@ class FieldApiTests(unittest.TestCase):
         pump = next(item for item in copy["field_objects"] if item["type"] == "pump")
         self.assertEqual((pump["flow_min"], pump["flow_max"]), (12, 80))
 
+    def test_migration_copy_keeps_field_by_plc_and_blocks_cross_zone_gateway(self):
+        payload = api_tests.ScenarioApiTests.payload()
+        payload["network"]["zones"] = [
+            {"zone_id": "field", "name": "Campo", "purdue_level": "L0", "subnet": "172.30.10.0/25"},
+            {"zone_id": "control", "name": "Control", "purdue_level": "L1", "subnet": "172.30.10.128/25"},
+        ]
+        payload["devices"][0].update(zone_id="control", ip="172.30.10.138")
+        payload["field_runtime"] = {"zone_id": "field"}
+        created = self.client.post("/api/scenarios", json=payload)
+        self.assertEqual(created.status_code, 201, created.text)
+        source_id = created.json()["id"]
+
+        migrated = self.client.post(f"/api/scenarios/{source_id}/field-migration-copy", json={})
+        self.assertEqual(migrated.status_code, 201, migrated.text)
+        copy = migrated.json()
+        self.assertEqual(copy["field_runtime"]["zone_id"], "field")
+        self.assertEqual({item["zone_id"] for item in copy["field_objects"]}, {"control"})
+        self.assertTrue(all(link["route_enabled"] is False for link in copy["signal_connections"]))
+
     def test_schema_migration_is_additive_and_idempotent(self):
         with self.engine.begin() as connection:
             connection.exec_driver_sql("DROP TABLE scenario_audit_events")
@@ -1007,6 +1412,7 @@ class FieldApiTests(unittest.TestCase):
             connection.exec_driver_sql("ALTER TABLE scenarios DROP COLUMN signal_connections_json")
             connection.exec_driver_sql("ALTER TABLE scenarios DROP COLUMN process_connections_json")
             connection.exec_driver_sql("ALTER TABLE scenarios DROP COLUMN network_connections_json")
+            connection.exec_driver_sql("ALTER TABLE scenarios DROP COLUMN field_runtime_json")
             connection.exec_driver_sql("INSERT INTO scenarios (id,name,network_json,devices_json,runtime_devices_json,status,created_at) VALUES ('legacy','Legacy','{}','[]','[]','stopped','2026-01-01')")
         create_db_and_tables(self.engine)
         create_db_and_tables(self.engine)
@@ -1014,9 +1420,10 @@ class FieldApiTests(unittest.TestCase):
             record = session.get(ScenarioRecord, "legacy")
             self.assertEqual(record.name, "Legacy")
             self.assertEqual(json.loads(record.field_objects_json), [])
-        self.assertEqual(json.loads(record.signal_connections_json), [])
-        self.assertEqual(json.loads(record.process_connections_json), [])
-        self.assertEqual(json.loads(record.network_connections_json), [])
+            self.assertEqual(json.loads(record.signal_connections_json), [])
+            self.assertEqual(json.loads(record.process_connections_json), [])
+            self.assertEqual(json.loads(record.network_connections_json), [])
+            self.assertEqual(json.loads(record.field_runtime_json), {})
         self.assertIn("scenario_audit_events", inspect(self.engine).get_table_names())
 
     def test_pump_preview_preserves_flow_parameters_and_both_addresses(self):

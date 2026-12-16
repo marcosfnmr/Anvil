@@ -68,15 +68,16 @@ class ModbusContainerSchemaTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 ModbusConfig.model_validate({**payload, "points": [{"type": "coil", "name": "c", "address": 0}]})
 
-    def test_rtu_rejects_tcp_jitter_profile(self):
-        with self.assertRaises(ValueError):
-            ModbusConfig.model_validate({"transport": "rtu", "response_jitter_ms": 1,
-                                         "points": [{"type": "coil", "name": "c", "address": 0}]})
-
-    def test_rtu_rejects_tcp_fault_probability(self):
-        with self.assertRaises(ValueError):
-            ModbusConfig.model_validate({"transport": "rtu", "fault_probability": 0.5,
-                                         "points": [{"type": "coil", "name": "c", "address": 0}]})
+    def test_rtu_accepts_configured_delay_jitter_and_fault_profiles(self):
+        config = ModbusConfig.model_validate({
+            "transport": "rtu", "response_delay_ms": 25, "response_jitter_ms": 15,
+            "response_jitter_distribution": "uniform", "response_jitter_seed": 9,
+            "fault_mode": "device_failure", "fault_probability": 0.5, "fault_seed": 17,
+            "points": [{"type": "coil", "name": "c", "address": 0}],
+        })
+        self.assertEqual((config.response_delay_ms, config.response_jitter_ms), (25, 15))
+        self.assertEqual((config.fault_mode, config.fault_probability, config.fault_seed),
+                         ("device_failure", 0.5, 17))
 
     def test_tcp_jitter_distributions_and_seed_are_validated(self):
         base = {"points": [{"type": "coil", "name": "c", "address": 0}]}
@@ -89,8 +90,8 @@ class ModbusContainerSchemaTests(unittest.TestCase):
                        {"response_jitter_seed": True}, {"response_jitter_seed": 2147483648}):
             with self.assertRaises(ValueError):
                 ModbusConfig.model_validate({**base, **values})
-        with self.assertRaises(ValueError):
-            ModbusConfig.model_validate({**base, "transport": "rtu", "response_jitter_distribution": "uniform"})
+        rtu = ModbusConfig.model_validate({**base, "transport": "rtu", "response_jitter_distribution": "uniform"})
+        self.assertEqual(rtu.response_jitter_distribution, "uniform")
 
 
 if __name__ == "__main__":

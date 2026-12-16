@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import shutil
 import subprocess
@@ -42,17 +43,28 @@ def linked_local_files() -> set[Path]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--site-dir",
+        type=Path,
+        default=SITE,
+        help="output directory (defaults to the repository's site/ preview directory)",
+    )
+    args = parser.parse_args()
+    site_dir = args.site_dir.resolve()
     references = linked_local_files()
     result = subprocess.run(
-        [sys.executable, "-m", "mkdocs", "build", "--strict"], cwd=ROOT, check=False
+        [sys.executable, "-m", "mkdocs", "build", "--strict", "--site-dir", str(site_dir)],
+        cwd=ROOT,
+        check=False,
     )
     if result.returncode:
         return result.returncode
     for source in references:
-        destination = SITE / source.relative_to(ROOT)
+        destination = site_dir / source.relative_to(ROOT)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
-    print(f"Incluidas {len(references)} referencias locales de código y ejemplos en {SITE}")
+    print(f"Incluidas {len(references)} referencias locales de código y ejemplos en {site_dir}")
     return 0
 
 

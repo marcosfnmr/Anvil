@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import sqlite3
 import threading
 import unittest
 import json
@@ -87,6 +88,56 @@ class TcpGatewayTests(unittest.TestCase):
             upstream_listener.close()
             relay_thread.join(timeout=2)
             server_thread.join(timeout=2)
+
+    def test_rewrite_fails_closed_if_audit_event_cannot_be_persisted(self) -> None:
+        upstream_listener = socket.socket()
+        upstream_listener.bind(("127.0.0.1", 0))
+        upstream_listener.listen(1)
+        upstream_port = upstream_listener.getsockname()[1]
+        request = b"\x00\x0c\x00\x00\x00\x06\x01\x03\x00\x0a\x00\x01"
+        response = b"\x00\x0c\x00\x00\x00\x05\x01\x03\x02\x00\x15"
+
+        def server() -> None:
+            peer, _ = upstream_listener.accept()
+            with peer:
+                _read_exact(peer, len(request))
+                peer.sendall(response)
+
+        server_thread = threading.Thread(target=server, daemon=True)
+        server_thread.start()
+        temp_dir = tempfile.TemporaryDirectory()
+        queue_path = os.path.join(temp_dir.name, "events.sqlite3")
+        gateway = None
+        with patch.dict(os.environ, {
+            "ANVIL_PROTOCOL_AUDIT_ACK_TOKEN": "a" * 43,
+            "ANVIL_PROTOCOL_AUDIT_PATH": queue_path,
+        }):
+            gateway = Gateway({
+                "route_id": "unit-test", "listen_ip": "127.0.0.1", "listen_port": 25003,
+                "source_ip": "127.0.0.1", "target_ip": "127.0.0.1",
+                "target_port": upstream_port, "latency_ms": 0,
+                "inspect_protocol": "modbus-tcp", "control_token": "x" * 43,
+            })
+        gateway.set_rules((RewriteRule("pressure", 1, 3, 10, 900, "exercise-1", "event-1"),))
+        client, relay = socket.socketpair()
+        client.settimeout(2)
+        relay_thread = threading.Thread(target=gateway._serve, args=(relay,), daemon=True)
+        relay_thread.start()
+        try:
+            with patch.object(gateway._audit_queue, "append",
+                              side_effect=sqlite3.OperationalError("audit storage unavailable")):
+                client.sendall(request)
+                # The relay must close the flow instead of releasing a rewritten
+                # value whose durable audit event could not be committed.
+                self.assertEqual(client.recv(1), b"")
+            self.assertEqual(gateway._audit_queue.pending()["events"], [])
+        finally:
+            client.close()
+            upstream_listener.close()
+            relay_thread.join(timeout=2)
+            server_thread.join(timeout=2)
+            gateway._audit_queue.close()
+            temp_dir.cleanup()
 
     def test_other_route_protocol_remains_byte_transparent(self) -> None:
         upstream_listener = socket.socket()

@@ -43,6 +43,24 @@ def valid_config() -> dict:
 
 
 class PLCConfigTests(unittest.TestCase):
+    def test_runtime_accepts_explicit_legacy_component_offsets(self) -> None:
+        config = valid_config()
+        config["components"] = [
+            {"type": "valve", "name": "valve", "db": 1, "byte_offset": 6,
+             "bit_offset": 3, "initial_state": False},
+            {"type": "analog_sensor", "name": "sensor", "db": 1,
+             "byte_offset": 8, "unit": "bar", "min_value": 0, "max_value": 10,
+             "simulation": {"mode": "constant"}},
+            {"type": "pump_command", "name": "pump", "db": 1,
+             "byte_offset": 12, "bit_offset": 0, "flow_byte_offset": 14,
+             "flow_min": 0, "flow_max": 100, "initial_state": False},
+            {"type": "pump_flow", "name": "pump", "db": 1,
+             "byte_offset": 14, "command_byte_offset": 12, "command_bit_offset": 0,
+             "flow_min": 0, "flow_max": 100},
+        ]
+        parsed = PLCConfig.model_validate(config)
+        self.assertEqual([component.byte_offset for component in parsed.components], [6, 8, 12, 14])
+
     def test_sensor_noise_seed_is_bounded_and_strict(self) -> None:
         config = valid_config()
         config["components"][1]["simulation"].update(noise=0.2, seed=4294967295)
@@ -86,6 +104,20 @@ class PLCConfigTests(unittest.TestCase):
                 config["scan_cycle_ms"] = value
                 with self.assertRaises(ValidationError):
                     PLCConfig.model_validate(config)
+
+    def test_scan_jitter_configuration_is_bounded_and_seeded(self) -> None:
+        config = valid_config()
+        self.assertEqual((PLCConfig.model_validate(config).scan_jitter_ms,
+                          PLCConfig.model_validate(config).scan_jitter_seed), (0, 0))
+        config.update(scan_jitter_ms=80, scan_jitter_distribution="normal", scan_jitter_seed=19)
+        parsed = PLCConfig.model_validate(config)
+        self.assertEqual((parsed.scan_jitter_ms, parsed.scan_jitter_distribution,
+                          parsed.scan_jitter_seed), (80, "normal", 19))
+        for values in ({"scan_jitter_ms": -1}, {"scan_jitter_ms": 10001},
+                       {"scan_jitter_ms": True}, {"scan_jitter_distribution": "exponential"},
+                       {"scan_jitter_seed": True}, {"scan_jitter_seed": 2147483648}):
+            with self.subTest(values=values), self.assertRaises(ValidationError):
+                PLCConfig.model_validate({**valid_config(), **values})
 
     def test_accepts_the_mvp_configuration(self) -> None:
         config = PLCConfig.model_validate(valid_config())

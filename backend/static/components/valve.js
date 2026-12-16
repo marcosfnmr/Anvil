@@ -15,6 +15,8 @@ registerComponentType("valve", {
   fields: [
     { path: "name", label: "Nombre", type: "text", full: true },
     { path: "db", label: "DB", type: "number", min: 1 },
+    { path: "byte_offset", label: "Byte DB · vacío = automático", type: "number", min: 0 },
+    { path: "bit_offset", label: "Bit DB · vacío = automático", type: "number", min: 0, max: 7 },
     { path: "initial_state", label: "Inicial abierta", type: "checkbox" },
   ],
 });

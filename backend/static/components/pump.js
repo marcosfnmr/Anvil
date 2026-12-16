@@ -10,6 +10,7 @@ registerComponentType("pump", {
   fields: [
     { path: "name", label: "Nombre", type: "text", full: true },
     { path: "db", label: "DB", type: "number", min: 1 },
+    { path: "byte_offset", label: "Byte DB · vacío = automático", type: "number", min: 0, step: 2, help: "La orden BOOL empieza en este byte y el caudal REAL en byte +2; el byte debe ser par." },
     { path: "initial_state", label: "En marcha al iniciar", type: "checkbox" },
     { path: "flow_min", label: "Caudal mínimo", type: "number", min: 0, step: "any" },
     { path: "flow_max", label: "Caudal máximo", type: "number", min: 0, step: "any" },

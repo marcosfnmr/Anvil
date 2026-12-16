@@ -25,10 +25,27 @@ from s7_links import S7Links
 from field_bridge import FieldBridge
 from control_logic import ControlLogic
 from retained_state import load_state, save_state
+from timing import FixedRateCycle
+from s7_identity import S7_315_PROFILE, szl_data_for_profile
 
 
 LOGGER = logging.getLogger("anvil.plc")
 SIMULATION_INTERVAL_SECONDS = 0.1
+
+
+class AnvilS7Server(Server):
+    """Snap7 server with an explicitly selected CPU identification profile."""
+
+    def __init__(self, cpu_profile: str, plc_id: str, *args, **kwargs):
+        self.cpu_profile = cpu_profile or S7_315_PROFILE
+        self.plc_id = plc_id
+        super().__init__(*args, **kwargs)
+
+    def _get_szl_data(self, szl_id: int, szl_index: int):
+        identity = szl_data_for_profile(self.cpu_profile, szl_id, self.plc_id)
+        if identity is not None:
+            return identity
+        return super()._get_szl_data(szl_id, szl_index)
 
 
 def load_config() -> PLCConfig:
@@ -97,18 +114,32 @@ def run_simulation(
     logic: ControlLogic | None = None,
     io_buffers: dict[str, bytearray] | None = None,
     persist_logic_state=None,
+    monotonic=None,
+    scan_jitter_ms: int = 0,
+    scan_jitter_seed: int = 0,
+    scan_jitter_distribution: str = "deterministic",
 ) -> None:
     """Update simulated inputs at the configured PLC scan interval."""
     io_buffers = io_buffers or {}
-    last_checkpoint = time.monotonic()
+    clock = monotonic or time.monotonic
+    scheduler = FixedRateCycle(scan_cycle_seconds, clock, scan_jitter_ms,
+                               scan_jitter_seed, scan_jitter_distribution)
+    scan_sequence = 0
+    last_scan_started = None
+    last_checkpoint = clock()
     last_logic_state = None
     while not stop_event.is_set():
+        scan_started = clock()
+        elapsed_seconds = (scan_cycle_seconds if last_scan_started is None
+                           else max(0.0, scan_started - last_scan_started))
+        last_scan_started = scan_started
+        scan_sequence += 1
         for component in components:
             component_buffer = _component_buffer(component, db_buffers, io_buffers)
             component_area = getattr(component.config, "area", "DB")
             if field and any(binding["direction"] == "input" and binding.get("area", "DB") == component_area and (component_area != "DB" or binding.get("db") == component.config.db) and binding["byte_offset"] == component.config.byte_offset and binding.get("bit_offset", 0) == getattr(component.config, "bit_offset", 0) for binding in field.config["bindings"]):
                 continue
-            component.simulate(component_buffer, scan_cycle_seconds)
+            component.simulate(component_buffer, elapsed_seconds)
         if links:
             links.apply_values()
         if field:
@@ -121,7 +152,7 @@ def run_simulation(
                         outputs[binding["connection_id"]] = bool(buffer[binding["byte_offset"]] & (1 << binding["bit_offset"]))
                     else:
                         outputs[binding["connection_id"]] = float(struct.unpack_from(">f", buffer, binding["byte_offset"])[0])
-            values = field.exchange(outputs)
+            values = field.exchange(outputs, scan_sequence=scan_sequence)
             for binding in bindings:
                 if binding["direction"] != "input" or binding["connection_id"] not in values:
                     continue
@@ -134,7 +165,7 @@ def run_simulation(
                     struct.pack_into(">f", buffer, binding["byte_offset"], value)
         if logic:
             logic.apply()
-            now = time.monotonic()
+            now = clock()
             if persist_logic_state:
                 snapshot = logic.export_state()
                 discrete_state = {key: value for key, value in snapshot["state"].items()
@@ -143,7 +174,9 @@ def run_simulation(
                     persist_logic_state(snapshot)
                     last_logic_state = copy.deepcopy(discrete_state)
                     last_checkpoint = now
-        stop_event.wait(scan_cycle_seconds)
+        skipped = scheduler.wait_next(stop_event)
+        if skipped:
+            LOGGER.warning("PLC scan overrun; skipped %d nominal cycle(s)", skipped)
     if logic and persist_logic_state:
         persist_logic_state(logic.export_state())
 
@@ -163,7 +196,7 @@ def main() -> int:
     db_buffers = create_db_buffers(config)
     io_buffers = create_io_buffers(config)
     audit_queue = ProtocolAuditQueue()
-    server = Server()
+    server = AnvilS7Server(config.cpu_profile, config.plc_id)
     capture = ProtocolCapture(
         db_buffers,
         io_buffers=io_buffers,
@@ -184,6 +217,7 @@ def main() -> int:
         [rule.model_dump(mode="json") for rule in config.logic], db_buffers,
         [timer.model_dump(mode="json") for timer in config.timers],
         boolean_rules=[rule.model_dump(mode="json") for rule in config.boolean_logic],
+        edge_triggers=[trigger.model_dump(mode="json") for trigger in config.edge_triggers],
         latches=[latch.model_dump(mode="json") for latch in config.latches],
         counters=[counter.model_dump(mode="json") for counter in config.counters],
         sequences=[sequence.model_dump(mode="json") for sequence in config.sequences],
@@ -210,7 +244,10 @@ def main() -> int:
             field.config["scan_cycle_ms"] = config.scan_cycle_ms
             field.start()
         run_simulation(components, db_buffers, stop_event, links, field, config.scan_cycle_ms / 1000,
-                       logic, io_buffers, persist_logic_state)
+                       logic, io_buffers, persist_logic_state,
+                       scan_jitter_ms=config.scan_jitter_ms,
+                       scan_jitter_seed=config.scan_jitter_seed,
+                       scan_jitter_distribution=config.scan_jitter_distribution)
         return 0
     except Exception:
         LOGGER.exception("PLC simulator stopped because of an unexpected error")

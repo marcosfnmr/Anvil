@@ -49,6 +49,21 @@ def register_device(type_name: str) -> Callable[[type[DeviceType]], type[DeviceT
             values = getattr(device_class, field, ())
             if not isinstance(values, (tuple, list)) or any(not isinstance(value, str) or not value.strip() for value in values):
                 raise TypeError(f"Device adapter '{type_name}' field '{field}' must be a sequence of non-empty strings")
+        from .protocols import PROTOCOL_REGISTRY
+
+        protocols = getattr(device_class, "protocols", ())
+        if len(set(protocols)) != len(protocols):
+            raise ValueError(f"Device adapter '{type_name}' declares duplicate protocols")
+        for protocol_id in protocols:
+            descriptor = PROTOCOL_REGISTRY.get(protocol_id)
+            if descriptor is None:
+                raise ValueError(
+                    f"Device adapter '{type_name}' references unregistered protocol '{protocol_id}'"
+                )
+            if descriptor.status != "implemented":
+                raise ValueError(
+                    f"Device adapter '{type_name}' cannot advertise planned protocol '{protocol_id}'"
+                )
         components = getattr(device_class, "component_types", ())
         if (not isinstance(components, (set, frozenset, tuple, list))
                 or any(not isinstance(value, str) or not value.strip() for value in components)):

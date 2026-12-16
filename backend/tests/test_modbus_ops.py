@@ -34,6 +34,18 @@ class ModbusOperationTests(unittest.TestCase):
         self.assertIn("ModbusTcpClient", command[2])
         self.assertEqual(command[3:9], ["read", "tcp", "1502", "3", "holding_register", "4"])
 
+    def test_read_preserves_process_quality_metadata(self) -> None:
+        self.container.exec_run.return_value = SimpleNamespace(exit_code=0, output=json.dumps({
+            "value": 7, "raw_hex": "0007",
+            "communication": {"quality": "good", "process_quality": "fault"},
+        }).encode())
+        point = self.runtime["config"]["points"][2]
+        result = read_device_values(self.manager, "scenario", {
+            **self.runtime, "config": {**self.runtime["config"], "points": [point]},
+        })["values"][0]
+        self.assertEqual(result["communication"]["quality"], "good")
+        self.assertEqual(result["process_quality"], "fault")
+
     def test_writes_point_and_reads_back_value(self) -> None:
         self.respond(123, "007b")
         response = write_device_point(self.manager, "scenario", self.runtime, self.runtime["config"]["points"][1], 123)

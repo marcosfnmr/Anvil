@@ -34,10 +34,11 @@ El orquestador aplica una política fija de mínimos privilegios a cada contened
   ficheros de 10 MB por contenedor para acotar disco y ampliar la ventana de
   recogida de auditoría legacy; los runtimes actuales además usan una cola SQLite
   de auditoría en un volumen Docker privado por dispositivo;
+- los enlaces de señales de campo publican calidad en un volumen Docker privado por PLC/Modbus; solo el controlador escribe y SCADA lo monta en modo de solo lectura, sin abrir un puerto adicional;
 - sin contenedores `privileged`, red host, dispositivos ni mounts del host; la única excepción de red host es el perfil de captura de segmento, descrito abajo;
 - solo `NET_BIND_SERVICE` para PLC S7 (TCP/102) y Modbus TCP cuando el puerto configurado es menor de 1024.
 
-Las redes de escenarios usan `internal` y `com.docker.network.bridge.gateway_mode_ipv4=isolated`: no tienen egress implícito ni dirección gateway en el host. Se requiere Docker Engine 28 o posterior para este modo. Una prueba crea un listener temporal en el gateway del bridge normal e intenta alcanzarlo desde el escenario; la conexión debe fallar. La publicación protocolaria está desactivada por defecto. Si se solicita explícitamente, el checkout actual crea un relay S7/Modbus y un binding en una IP host concreta (`127.0.0.1` por defecto), pero el probe desde WSL/Windows no alcanza el servicio. Por tanto, ese prototipo no debe usarse como acceso funcional hasta superar las pruebas descritas en [acceso controlado](ACCESS.md). Evita `0.0.0.0` y no abras directamente la red/puerto del escenario como workaround. Si un adaptador requiere más privilegios o persistencia sobre el filesystem raíz, la política debe revisarse con una prueba de protocolo y confinamiento antes de incluirlo.
+Las redes de escenarios usan `internal` y `com.docker.network.bridge.gateway_mode_ipv4=isolated`: no tienen egress implícito ni dirección gateway en el host. Se requiere Docker Engine 28 o posterior para este modo. Una prueba crea un listener temporal en el gateway del bridge normal e intenta alcanzarlo desde el escenario; la conexión debe fallar. La publicación protocolaria está desactivada por defecto. Si se solicita explícitamente, el checkout crea un relay S7/Modbus y un binding en una IPv4 concreta del host (`127.0.0.1` por defecto). El probe Docker local de `integration/external_protocol_probe.py` verificó desde Linux del mismo host COTP y lectura/escritura S7 con Snap7, y lectura/escritura de coils Modbus con PyModbus. La prueba confirma el binding loopback, no acceso desde otra máquina ni desde una interfaz LAN; consulta [acceso controlado](ACCESS.md). Evita `0.0.0.0` y no abras directamente la red/puerto del escenario como workaround. Si un adaptador requiere más privilegios o persistencia sobre el filesystem raíz, la política debe revisarse con una prueba de protocolo y confinamiento antes de incluirlo.
 
 La salida a Internet sigue bloqueada por defecto para los dispositivos del
 escenario. Una excepción explícita está disponible para estaciones de ingeniería
@@ -133,6 +134,14 @@ y verifica el daemon antes de apuntar Anvil a él. La guía requiere `newuidmap`
 daemon que mantiene servicios existentes solo para habilitar este modo. En Linux:
 
 ```bash
+python integration/rootless_preflight.py --socket "${XDG_RUNTIME_DIR:?}/docker.sock"
+```
+
+El preflight consulta solo ese socket y no instala paquetes ni cambia el daemon.
+Continúa únicamente si todos los checks pasan; luego configura Compose para usar
+el mismo path.
+
+```bash
 export ANVIL_DOCKER_SOCKET="${XDG_RUNTIME_DIR:?}/docker.sock"
 export ANVIL_DOCKER_API_USER=0:0
 docker --host "unix://${ANVIL_DOCKER_SOCKET}" info --format '{{json .SecurityOptions}}'
@@ -156,12 +165,11 @@ Docker rootless.
 
 En este modo las imágenes, contenedores y redes del stack residen en el daemon
 rootless. Los previews administrados por otro daemon no se reemplazan. La
-publicación solicitada por UI/API usa un relay, pero el acceso S7/Modbus desde
-el host no está demostrado en este checkout; no la uses como funcional ni
-publiques directamente el puerto del PLC como workaround. La prueba de aislamiento/egress y la
-interoperabilidad deben repetirse con el helper de red rootless elegido: esta
-variante reduce la autoridad del daemon, pero no se declara verificada en un host
-hasta ejecutar esos smokes allí.
+publicación solicitada por UI/API usa un relay. La interoperabilidad por
+loopback se verificó con Docker Engine rootful; no se ha repetido en Docker
+rootless. Repite aislamiento/egress e interoperabilidad con el helper de red
+rootless elegido: esta variante reduce la autoridad del daemon, pero no se
+declara verificada en un host hasta ejecutar esos smokes allí.
 
 ## Prueba real
 

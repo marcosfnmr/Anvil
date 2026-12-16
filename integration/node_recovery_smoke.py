@@ -37,11 +37,14 @@ def choose_subnet(client: docker.DockerClient) -> ipaddress.IPv4Network:
                 occupied.append(ipaddress.ip_network(config["Subnet"]))
             except (KeyError, ValueError):
                 continue
-    for third_octet in range(160, 250):
-        candidate = ipaddress.ip_network(f"172.29.{third_octet}.0/24")
-        if not any(candidate.overlaps(item) for item in occupied):
-            return candidate
-    raise RuntimeError("No free subnet is available in 172.29.160.0/24–172.29.249.0/24")
+    # Avoid hard-coding the application's usual 172.2x/16 Docker pools; a
+    # populated development host can reserve every /24 in that range.
+    for second_octet in range(240, 256):
+        for third_octet in range(1, 255):
+            candidate = ipaddress.ip_network(f"10.{second_octet}.{third_octet}.0/24")
+            if not any(candidate.overlaps(item) for item in occupied):
+                return candidate
+    raise RuntimeError("No free subnet is available in 10.240.1.0/24–10.255.254.0/24")
 
 
 def restart_signature(container: docker.models.containers.Container) -> tuple[int, str]:
@@ -299,15 +302,17 @@ def main() -> int:
             return 0
     finally:
         if scenario_id:
-            try:
-                manager.stop(scenario_id)
-            except Exception:
-                pass
-            try:
-                with TestClient(app) as cleanup_client:
-                    cleanup_client.delete(f"/api/scenarios/{scenario_id}")
-            except Exception:
-                pass
+            with TestClient(app) as cleanup_client:
+                stopped = cleanup_client.post(f"/api/scenarios/{scenario_id}/stop")
+                if stopped.status_code != 200:
+                    raise RuntimeError(
+                        f"Smoke cleanup could not stop its scenario ({stopped.status_code}): {stopped.text}"
+                    )
+                deleted = cleanup_client.delete(f"/api/scenarios/{scenario_id}")
+                if deleted.status_code != 204:
+                    raise RuntimeError(
+                        f"Smoke cleanup could not delete its scenario ({deleted.status_code}): {deleted.text}"
+                    )
         docker_client.close()
         engine.dispose()
         for suffix in ("", "-wal", "-shm"):

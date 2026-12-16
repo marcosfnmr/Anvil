@@ -26,7 +26,7 @@ class PlcS7Device(Device):
     image = os.environ.get("ANVIL_PLC_IMAGE", "anvil/plc-s7:dev")
     config_model = PlcS7ConfigInput
     protocols = ("s7comm",)
-    capabilities = ("server", "db-m-i-q", "boolean-real", "scan-logic", "optional-host-forwarding")
+    capabilities = ("server", "db-m-i-q", "boolean-real", "scan-logic", "cpu-identification-profiles", "optional-host-forwarding")
     component_types = frozenset({"valve", "motor", "digital_input", "alarm", "pump", "analog_sensor", "remote_input", "io_channel"})
 
     @classmethod
@@ -63,35 +63,44 @@ class PlcS7Device(Device):
                 runtime_components.append(component_data)
                 continue
             if isinstance(component, PumpInput):
-                if bit_offset:
-                    byte_offset += 1
-                    bit_offset = 0
-                if byte_offset % 2:
-                    byte_offset += 1
+                if component.byte_offset is not None:
+                    byte_offset = component.byte_offset
+                else:
+                    if bit_offset:
+                        byte_offset += 1
+                    if byte_offset % 2:
+                        byte_offset += 1
                 component_data["command_byte_offset"] = byte_offset
                 component_data["command_bit_offset"] = 0
                 component_data["flow_byte_offset"] = byte_offset + 2
                 command = {**component_data, "type": "pump_command", "byte_offset": byte_offset, "bit_offset": 0}
                 flow = {**component_data, "type": "pump_flow", "byte_offset": byte_offset + 2}
                 runtime_components.extend((command, flow))
-                cursors[key] = (byte_offset + 6, 0)
+                cursors[key] = max(cursors.get(key, (0, 0)), (byte_offset + 6, 0))
                 if byte_offset + 6 > device.config.db_size:
                     raise ValueError(f"pump '{component.name}' exceeds DB{component.db} size ({device.config.db_size} bytes)")
                 continue
             if isinstance(component, (ValveInput, MotorInput, DigitalInputInput, AlarmInput)) or isinstance(component, RemoteInput) and component.data_type == "BOOL":
+                if component.byte_offset is not None:
+                    byte_offset = component.byte_offset
+                    bit_offset = component.bit_offset or 0
                 component_data["byte_offset"] = byte_offset
                 component_data["bit_offset"] = bit_offset
-                bit_offset += 1
-                if bit_offset == 8:
+                next_bit = bit_offset + 1
+                if next_bit == 8:
                     byte_offset += 1
                     bit_offset = 0
+                else:
+                    bit_offset = next_bit
                 required_end = component_data["byte_offset"] + 1
             elif isinstance(component, (AnalogSensorInput, RemoteInput)):
-                if bit_offset:
-                    byte_offset += 1
-                    bit_offset = 0
-                if byte_offset % 2:
-                    byte_offset += 1
+                if component.byte_offset is not None:
+                    byte_offset = component.byte_offset
+                else:
+                    if bit_offset:
+                        byte_offset += 1
+                    if byte_offset % 2:
+                        byte_offset += 1
                 component_data["byte_offset"] = byte_offset
                 required_end = byte_offset + 4
                 byte_offset = required_end
@@ -104,7 +113,7 @@ class PlcS7Device(Device):
                     f"({device.config.db_size} bytes)"
                 )
 
-            cursors[key] = (byte_offset, bit_offset)
+            cursors[key] = max(cursors.get(key, (0, 0)), (byte_offset, bit_offset))
             runtime_components.append(component_data)
 
         logic = []
@@ -170,6 +179,31 @@ class PlcS7Device(Device):
                             and (item["type"] in boolean_input_types
                                  or item["type"] == "remote_input" and item.get("data_type") == "BOOL"
                                  or item["type"] == "io_channel" and item.get("area", "DB") == "DB" and item["direction"] == "input" and item["data_type"] == "BOOL")), None)
+            extra_inputs = []
+            for contact in rule.extra_inputs:
+                component = next((item for item in runtime_components
+                                  if item["name"] == contact.component
+                                  and (item["type"] in boolean_input_types
+                                       or item["type"] == "remote_input" and item.get("data_type") == "BOOL"
+                                       or item["type"] == "io_channel" and item.get("area", "DB") == "DB" and item["direction"] == "input" and item["data_type"] == "BOOL")), None)
+                if component is None:
+                    raise ValueError(f"boolean rule '{rule.name}' could not resolve contact '{contact.component}'")
+                extra_inputs.append({"db": component["db"], "byte_offset": component["byte_offset"],
+                                     "bit_offset": component.get("bit_offset", 0), "negated": contact.negated})
+            parallel_branches = []
+            for branch_index, branch in enumerate(rule.parallel_branches):
+                branch_contacts = []
+                for contact in branch.contacts:
+                    component = next((item for item in runtime_components
+                                      if item["name"] == contact.component
+                                      and (item["type"] in boolean_input_types
+                                           or item["type"] == "remote_input" and item.get("data_type") == "BOOL"
+                                           or item["type"] == "io_channel" and item.get("area", "DB") == "DB" and item["direction"] == "input" and item["data_type"] == "BOOL")), None)
+                    if component is None:
+                        raise ValueError(f"boolean rule '{rule.name}' branch {branch_index + 1} could not resolve contact '{contact.component}'")
+                    branch_contacts.append({"db": component["db"], "byte_offset": component["byte_offset"],
+                                            "bit_offset": component.get("bit_offset", 0), "negated": contact.negated})
+                parallel_branches.append({"contacts": branch_contacts})
             output_component = next((item for item in runtime_components
                                      if item["name"] == rule.output_component
                                      and (item["type"] in boolean_output_types
@@ -190,6 +224,32 @@ class PlcS7Device(Device):
                 "operator": rule.operator,
                 "input_a_negated": rule.input_a_negated,
                 "input_b_negated": rule.input_b_negated,
+                "extra_inputs": extra_inputs,
+                "parallel_branches": parallel_branches,
+            })
+
+        edge_triggers = []
+        for trigger in device.config.edge_triggers:
+            input_component = next((item for item in runtime_components
+                                    if item["name"] == trigger.input_component
+                                    and (item["type"] in boolean_input_types
+                                         or item["type"] == "remote_input" and item.get("data_type") == "BOOL"
+                                         or item["type"] == "io_channel" and item.get("area", "DB") == "DB" and item["direction"] == "input" and item["data_type"] == "BOOL")), None)
+            output_component = next((item for item in runtime_components
+                                     if item["name"] == trigger.output_component
+                                     and (item["type"] in boolean_output_types
+                                          or item["type"] == "io_channel" and item.get("area", "DB") == "DB" and item["direction"] == "output" and item["data_type"] == "BOOL")), None)
+            if input_component is None or output_component is None:
+                raise ValueError(f"edge trigger '{trigger.name}' could not resolve its I/O components")
+            edge_triggers.append({
+                "name": trigger.name,
+                "input_db": input_component["db"],
+                "input_byte_offset": input_component["byte_offset"],
+                "input_bit_offset": input_component.get("bit_offset", 0),
+                "output_db": output_component["db"],
+                "output_byte_offset": output_component["byte_offset"],
+                "output_bit_offset": output_component.get("bit_offset", 0),
+                "mode": trigger.mode,
             })
 
         latches = []
@@ -218,6 +278,9 @@ class PlcS7Device(Device):
                 "reset_bit_offset": reset_input.get("bit_offset", 0),
                 "output_db": output_component["db"], "output_byte_offset": output_component["byte_offset"],
                 "output_bit_offset": output_component.get("bit_offset", 0),
+                # Keep legacy reset-dominant runtime configs byte-for-byte stable
+                # so retained-state fingerprints do not change after this upgrade.
+                **({"priority": "set"} if latch.priority == "set" else {}),
             })
 
         counters = []
@@ -295,8 +358,12 @@ class PlcS7Device(Device):
                 "plc_id": device.node_id,
                 "rack": device.config.rack,
                 "slot": device.config.slot,
+                "cpu_profile": device.config.cpu_profile,
                 "db_size": device.config.db_size,
                 "scan_cycle_ms": device.config.scan_cycle_ms,
+                "scan_jitter_ms": device.config.scan_jitter_ms,
+                "scan_jitter_distribution": device.config.scan_jitter_distribution,
+                "scan_jitter_seed": device.config.scan_jitter_seed,
                 "retain_logic_state": device.config.retain_logic_state,
                 "response_delay_ms": device.config.response_delay_ms,
                 "response_jitter_ms": device.config.response_jitter_ms,
@@ -308,6 +375,7 @@ class PlcS7Device(Device):
                 "components": runtime_components,
                 "logic": logic,
                 "boolean_logic": boolean_logic,
+                "edge_triggers": edge_triggers,
                 "latches": latches,
                 "counters": counters,
                 "sequences": sequences,
@@ -351,6 +419,10 @@ class PlcS7Device(Device):
         controlled_outputs.update(
             (item["output_db"], item["output_byte_offset"], item["output_bit_offset"])
             for item in runtime_device["config"].get("boolean_logic", [])
+        )
+        controlled_outputs.update(
+            (item["output_db"], item["output_byte_offset"], item["output_bit_offset"])
+            for item in runtime_device["config"].get("edge_triggers", [])
         )
         controlled_outputs.update(
             (item["output_db"], item["output_byte_offset"], item["output_bit_offset"])

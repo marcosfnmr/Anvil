@@ -170,8 +170,26 @@ class ControlTimerConfig(BaseModel):
     output_db: int = Field(ge=1)
     output_byte_offset: int = Field(ge=0)
     output_bit_offset: int = Field(ge=0, le=7)
-    mode: Literal["ton", "tof"] = "ton"
+    mode: Literal["ton", "tof", "tp"] = "ton"
     preset_ms: StrictInt = Field(ge=10, le=3_600_000)
+
+
+class BooleanContactConfig(BaseModel):
+    db: int = Field(ge=1)
+    byte_offset: int = Field(ge=0)
+    bit_offset: int = Field(ge=0, le=7)
+    negated: StrictBool = False
+
+
+class BooleanParallelBranchConfig(BaseModel):
+    contacts: list[BooleanContactConfig] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def distinct_contacts(self) -> "BooleanParallelBranchConfig":
+        addresses = [(item.db, item.byte_offset, item.bit_offset) for item in self.contacts]
+        if len(addresses) != len(set(addresses)):
+            raise ValueError("parallel BOOL branch requires distinct input addresses")
+        return self
 
 
 class BooleanLogicConfig(BaseModel):
@@ -189,18 +207,35 @@ class BooleanLogicConfig(BaseModel):
     operator: Literal["and", "or", "xor"]
     input_a_negated: StrictBool = False
     input_b_negated: StrictBool = False
+    extra_inputs: list[BooleanContactConfig] = Field(default_factory=list, max_length=6)
+    parallel_branches: list[BooleanParallelBranchConfig] = Field(default_factory=list, max_length=7)
 
     @model_validator(mode="after")
     def distinct_inputs(self) -> "BooleanLogicConfig":
-        if (self.input_a_db, self.input_a_byte_offset, self.input_a_bit_offset) == (
-            self.input_b_db, self.input_b_byte_offset, self.input_b_bit_offset
-        ):
-            raise ValueError("boolean logic requires two distinct input addresses")
+        addresses = [(self.input_a_db, self.input_a_byte_offset, self.input_a_bit_offset),
+                     (self.input_b_db, self.input_b_byte_offset, self.input_b_bit_offset),
+                     *((item.db, item.byte_offset, item.bit_offset) for item in self.extra_inputs)]
+        if len(addresses) != len(set(addresses)):
+            raise ValueError("boolean logic requires distinct input addresses")
+        if self.parallel_branches and self.operator != "and":
+            raise ValueError("parallel branches require AND contacts in the main rung")
         return self
 
 
+class EdgeTriggerConfig(BaseModel):
+    """Resolved addresses for IEC R_TRIG/F_TRIG one-scan pulses."""
+    name: str = Field(min_length=1)
+    input_db: int = Field(ge=1)
+    input_byte_offset: int = Field(ge=0)
+    input_bit_offset: int = Field(ge=0, le=7)
+    output_db: int = Field(ge=1)
+    output_byte_offset: int = Field(ge=0)
+    output_bit_offset: int = Field(ge=0, le=7)
+    mode: Literal["r_trig", "f_trig"] = "r_trig"
+
+
 class SetResetLatchConfig(BaseModel):
-    """Resolved input/output addresses for a reset-dominant SR latch."""
+    """Resolved input/output addresses and priority for an IEC SR/RS latch."""
     name: str = Field(min_length=1)
     set_db: int = Field(ge=1)
     set_byte_offset: int = Field(ge=0)
@@ -211,13 +246,14 @@ class SetResetLatchConfig(BaseModel):
     output_db: int = Field(ge=1)
     output_byte_offset: int = Field(ge=0)
     output_bit_offset: int = Field(ge=0, le=7)
+    priority: Literal["set", "reset"] = "reset"
 
     @model_validator(mode="after")
     def distinct_inputs(self) -> "SetResetLatchConfig":
         if (self.set_db, self.set_byte_offset, self.set_bit_offset) == (
             self.reset_db, self.reset_byte_offset, self.reset_bit_offset
         ):
-            raise ValueError("SR latch requires distinct set and reset inputs")
+            raise ValueError("latch requires distinct set and reset inputs")
         return self
 
 
@@ -285,8 +321,12 @@ class PLCConfig(BaseModel):
     plc_id: str = Field(min_length=1)
     rack: int = Field(ge=0)
     slot: int = Field(ge=0)
+    cpu_profile: Literal["s7-315-2-pn-dp", "anvil-s7-simulator"] = "s7-315-2-pn-dp"
     db_size: int = Field(gt=0)
     scan_cycle_ms: StrictInt = Field(default=100, ge=10, le=5000)
+    scan_jitter_ms: StrictInt = Field(default=0, ge=0, le=10000)
+    scan_jitter_distribution: Literal["deterministic", "uniform", "normal"] = "deterministic"
+    scan_jitter_seed: StrictInt = Field(default=0, ge=0, le=2147483647)
     retain_logic_state: StrictBool = False
     response_delay_ms: StrictInt = Field(default=0, ge=0, le=10000)
     response_jitter_ms: StrictInt = Field(default=0, ge=0, le=10000)
@@ -298,6 +338,7 @@ class PLCConfig(BaseModel):
     components: list[ComponentConfig] = Field(default_factory=list)
     logic: list[ControlLogicConfig] = Field(default_factory=list, max_length=32)
     boolean_logic: list[BooleanLogicConfig] = Field(default_factory=list, max_length=32)
+    edge_triggers: list[EdgeTriggerConfig] = Field(default_factory=list, max_length=32)
     timers: list[ControlTimerConfig] = Field(default_factory=list, max_length=32)
     latches: list[SetResetLatchConfig] = Field(default_factory=list, max_length=32)
     counters: list[UpCounterConfig] = Field(default_factory=list, max_length=32)
@@ -326,9 +367,10 @@ class PLCConfig(BaseModel):
                 )
             if isinstance(component, PumpFlowComponentConfig) and component.command_byte_offset >= self.db_size:
                 raise ValueError("pump command offset exceeds db_size")
-        rule_names = [rule.name for rule in [*self.logic, *self.boolean_logic, *self.timers, *self.latches, *self.counters, *self.sequences]]
+        rule_names = [rule.name for rule in [*self.logic, *self.boolean_logic, *self.edge_triggers, *self.timers, *self.latches, *self.counters, *self.sequences]]
         outputs = [(rule.output_db, rule.output_byte_offset, rule.output_bit_offset) for rule in self.logic]
         outputs.extend((rule.output_db, rule.output_byte_offset, rule.output_bit_offset) for rule in self.boolean_logic)
+        outputs.extend((rule.output_db, rule.output_byte_offset, rule.output_bit_offset) for rule in self.edge_triggers)
         outputs.extend((timer.output_db, timer.output_byte_offset, timer.output_bit_offset) for timer in self.timers)
         outputs.extend((latch.output_db, latch.output_byte_offset, latch.output_bit_offset) for latch in self.latches)
         outputs.extend((counter.output_db, counter.output_byte_offset, counter.output_bit_offset) for counter in self.counters)
@@ -378,16 +420,29 @@ class PLCConfig(BaseModel):
             if (timer.output_db, timer.output_byte_offset, timer.output_bit_offset) not in bool_outputs:
                 raise ValueError(f"timer '{timer.name}' output is not a writable BOOL output")
         for rule in self.boolean_logic:
-            if rule.input_a_db not in db_numbers or rule.input_b_db not in db_numbers or rule.output_db not in db_numbers:
+            input_addresses = [(rule.input_a_db, rule.input_a_byte_offset, rule.input_a_bit_offset),
+                               (rule.input_b_db, rule.input_b_byte_offset, rule.input_b_bit_offset),
+                               *((item.db, item.byte_offset, item.bit_offset) for item in rule.extra_inputs),
+                               *((item.db, item.byte_offset, item.bit_offset)
+                                 for branch in rule.parallel_branches for item in branch.contacts)]
+            input_dbs = [address[0] for address in input_addresses]
+            if any(db not in db_numbers for db in (*input_dbs, rule.output_db)):
                 raise ValueError(f"boolean rule '{rule.name}' references an unregistered DB")
-            if any(offset >= self.db_size for offset in (rule.input_a_byte_offset, rule.input_b_byte_offset, rule.output_byte_offset)):
+            if any(address[1] >= self.db_size for address in input_addresses) or rule.output_byte_offset >= self.db_size:
                 raise ValueError(f"boolean rule '{rule.name}' exceeds db_size")
-            if (rule.input_a_db, rule.input_a_byte_offset, rule.input_a_bit_offset) not in bool_inputs:
-                raise ValueError(f"boolean rule '{rule.name}' input A is not a mapped BOOL input")
-            if (rule.input_b_db, rule.input_b_byte_offset, rule.input_b_bit_offset) not in bool_inputs:
-                raise ValueError(f"boolean rule '{rule.name}' input B is not a mapped BOOL input")
+            if any(address not in bool_inputs for address in input_addresses):
+                raise ValueError(f"boolean rule '{rule.name}' contacts must be mapped BOOL inputs")
             if (rule.output_db, rule.output_byte_offset, rule.output_bit_offset) not in bool_outputs:
                 raise ValueError(f"boolean rule '{rule.name}' output is not a writable BOOL output")
+        for trigger in self.edge_triggers:
+            if trigger.input_db not in db_numbers or trigger.output_db not in db_numbers:
+                raise ValueError(f"edge trigger '{trigger.name}' references an unregistered DB")
+            if trigger.input_byte_offset >= self.db_size or trigger.output_byte_offset >= self.db_size:
+                raise ValueError(f"edge trigger '{trigger.name}' exceeds db_size")
+            if (trigger.input_db, trigger.input_byte_offset, trigger.input_bit_offset) not in bool_inputs:
+                raise ValueError(f"edge trigger '{trigger.name}' input is not a mapped BOOL input")
+            if (trigger.output_db, trigger.output_byte_offset, trigger.output_bit_offset) not in bool_outputs:
+                raise ValueError(f"edge trigger '{trigger.name}' output is not a writable BOOL output")
         for latch in self.latches:
             if latch.set_db not in db_numbers or latch.reset_db not in db_numbers or latch.output_db not in db_numbers:
                 raise ValueError(f"SR latch '{latch.name}' references an unregistered DB")

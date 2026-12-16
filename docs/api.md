@@ -14,7 +14,7 @@ referencia exacta de su build.
 | --- | --- |
 | Salud | `GET /api/health`, `GET /api/ready` |
 | Identidad | `/api/auth/status`, `bootstrap`, `login`, `me`, `logout`, `password` |
-| Escenarios | CRUD en `/api/scenarios`, catálogo, import/export, clonación, revisiones y copia con migración de campo |
+| Escenarios | CRUD en `/api/scenarios`, catálogo de dispositivos (`GET /api/scenarios/catalog`) y protocolos (`GET /api/scenarios/protocols`), import/export, clonación, revisiones y copia con migración de campo |
 | Topología | mapa de E/S, inventario de servicios/puertos, diagnóstico, valores del runtime de campo |
 | Despliegue | deploy, stop, pause, resume, estado y ciclo de vida de nodo |
 | Protocolos | lectura/escritura de PLC, Modbus, HMI/SCADA y estado de protocolo |

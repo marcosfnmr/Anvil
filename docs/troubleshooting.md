@@ -18,6 +18,17 @@ indica que hay que revisar SQLite o comunicación con Docker. Si usas preview,
 consulta [su guía](DEMO_PREVIEW.md) y confirma que la URL corresponde al puerto
 real; no presupongas que el preview y Compose usan la misma base.
 
+## Despliegue Docker falla
+
+Anvil conserva el detalle devuelto por Docker y añade pasos para casos conocidos:
+imagen o etiqueta ausente, autenticación de registry, arquitectura incompatible,
+falta de espacio, puerto/subred ocupados, daemon/permisos, nombre de contenedor
+repetido y montaje inválido. Para conflictos de nombre o endpoint, inspecciona
+las etiquetas `anvil.managed` y `anvil.scenario_id` antes de actuar. Conserva
+recursos externos; reconcilia o limpia solo recursos Anvil identificados como
+pertenecientes al escenario afectado. No uses `docker rm`, `docker network rm` ni
+`docker system prune` sobre recursos cuya propiedad no hayas comprobado.
+
 ## No puedo entrar
 
 - En una base nueva hace falta crear la primera cuenta con bootstrap habilitado.

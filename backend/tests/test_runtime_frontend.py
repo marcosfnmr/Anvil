@@ -53,7 +53,8 @@ class RuntimeFrontendTests(unittest.TestCase):
         self.assertIn("data-write-address", runtime.text)
         self.assertIn("audit-events/export", runtime.text)
         self.assertIn("/exercises/${this.exerciseRun.id}/start", runtime.text)
-        self.assertIn("Puntuación ${this.exerciseRun.score}/100", runtime.text)
+        self.assertIn('Puntuación ${active ? "provisional " : ""}${this.exerciseRun.score}/100', runtime.text)
+        self.assertIn('item.progress_state === "pending"', runtime.text)
         self.assertIn("this.exerciseRun.passed", runtime.text)
         self.assertIn("evidence-bundle.zip", runtime.text)
         self.assertIn("this.capabilities.evidenceExport", runtime.text)
@@ -84,7 +85,7 @@ class RuntimeFrontendTests(unittest.TestCase):
         self.assertEqual(virtual_nodes.status_code, 200)
         for type_name in ("hmi", "gateway", "firewall", "attacker-station", "engineering-station"):
             self.assertIn(type_name, virtual_nodes.text)
-        self.assertIn("Lee valores de PLC S7 y Modbus configurados", virtual_nodes.text)
+        self.assertIn("Consulta señales S7/Modbus configuradas", virtual_nodes.text)
         self.assertIn("Host de ingeniería con acceso opcional", virtual_nodes.text)
         self.assertIn("engineering_access_enabled", inspector.text)
         self.assertIn("data-hmi-read", inspector.text)

@@ -110,7 +110,7 @@ def _run(manager: Any, scenario_id: str, runtime: dict[str, Any], point: dict[st
     except (json.JSONDecodeError, IndexError) as error:
         raise DockerManagerError(f"Modbus device returned an invalid response: {output.strip()}") from error
     prefix = {"coil": "coil", "discrete_input": "discrete_input", "holding_register": "holding_register", "input_register": "input_register"}[kind]
-    return {"node_id": runtime["node_id"], "address": f"{prefix}:{point['address']}", "component_name": point["name"], "data_type": "BOOL" if kind in {"coil", "discrete_input"} else "UINT16", "value": response["value"], "raw_hex": response["raw_hex"], "unit": point.get("unit") or None, **({'communication':response['communication']} if 'communication' in response else {})}
+    return {"node_id": runtime["node_id"], "address": f"{prefix}:{point['address']}", "component_name": point["name"], "data_type": "BOOL" if kind in {"coil", "discrete_input"} else "UINT16", "value": response["value"], "raw_hex": response["raw_hex"], "unit": point.get("unit") or None, **({'communication':response['communication']} if 'communication' in response else {}), **({'process_quality':response['communication']['process_quality']} if response.get('communication', {}).get('process_quality') is not None else {})}
 
 
 def read_device_values(manager: Any, scenario_id: str, runtime: dict[str, Any]) -> dict[str, Any]:

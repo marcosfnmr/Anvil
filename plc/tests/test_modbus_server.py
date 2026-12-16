@@ -217,7 +217,6 @@ class ModbusServerContextTests(unittest.TestCase):
         for payload in (
             {"transport": "rtu", "unit_id": 0, "points": [{"type": "coil", "name": "c", "address": 0}]},
             {"transport": "rtu", "parity": "E", "points": [{"type": "coil", "name": "c", "address": 0}]},
-            {"transport": "rtu", "fault_mode": "disconnect", "points": [{"type": "coil", "name": "c", "address": 0}]},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 ModbusConfig.model_validate(payload)

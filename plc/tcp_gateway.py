@@ -11,6 +11,7 @@ import json
 import hmac
 import os
 import socket
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -232,9 +233,13 @@ class Gateway:
                             forwarded, matched = correlator.forward_request_with_matches(frame)
                         else:
                             forwarded, matched = correlator.forward_response(frame)
-                        self._send(destination, forwarded)
+                        # Persist the value-free match metadata before releasing
+                        # rewritten protocol bytes. Besides making the audit
+                        # durable, this prevents a client from observing an
+                        # unaudited mutation if persistence fails.
                         record_match(matched, "request" if requests else "response")
-            except (OSError, ModbusFrameError, ValueError):
+                        self._send(destination, forwarded)
+            except (OSError, ModbusFrameError, ValueError, sqlite3.Error):
                 # Malformed framing or ambiguous transaction state fails closed
                 # for this flow; never scan arbitrary bytes for a new boundary.
                 try:

@@ -91,8 +91,10 @@ pruebas funcionales. No es un simulador hidráulico de ingeniería: no modela
 presión de red, geometría de tubería, transitorios, cavitación, curvas de bomba
 ni límites de scan de un PLC físico. El catálogo sí incluye tuberías,
 distribuidores y colectores; sus relaciones se configuran como conexiones de
-proceso. Los ciclos de retorno, múltiples fuentes convergentes sin un colector
-explícito y una resolución general de redes hidráulicas quedan fuera del modelo.
+proceso. Algunos ciclos de retorno admitidos usan propagación iterativa acotada
+y exponen si convergen; no calculan presión de lazo. Las fuentes convergentes
+requieren un colector explícito. Una resolución hidráulica general queda fuera
+del modelo.
 
 ## Otras líneas y lecturas
 

@@ -22,7 +22,11 @@ def main():
             detail=error.read().decode('utf-8',errors='replace')
             error.add_note(f'{method} {path} response: {detail}')
             raise
-    fields=[{'object_id':'v','type':'valve','name':'Valve','response_seconds':1}, {'object_id':'s','type':'analog_sensor','name':'Sensor','min_value':0,'max_value':100,'unit':'%'}, {'object_id':'m','type':'motor','name':'Motor','response_seconds':.2}, {'object_id':'tank','type':'tank','name':'Leaking tank','initial_level_liters':20,'leak_flow_lpm':6}, {'object_id':'pressure','type':'analog_sensor','name':'Tank pressure','min_value':0,'max_value':20,'unit':'kPa','simulation':{'mode':'process'}}]
+    fields=[{'object_id':'v','type':'valve','name':'Valve','response_seconds':1}, {'object_id':'s','type':'analog_sensor','name':'Sensor','min_value':0,'max_value':100,'unit':'%'}, {'object_id':'m','type':'motor','name':'Motor','response_seconds':.2}, {'object_id':'tank','type':'tank','name':'Leaking tank','initial_level_liters':20,'leak_flow_lpm':6}, {'object_id':'pressure','type':'analog_sensor','name':'Tank pressure','min_value':0,'max_value':20,'unit':'kPa','simulation':{'mode':'process'}},
+            {'object_id':'loop-tank','type':'tank','name':'Pump recirculation tank','capacity_liters':1000,'height_m':2,'initial_level_liters':1000,'outlet_flow_lpm':100},
+            {'object_id':'loop-pump','type':'pump','name':'PLC controlled pump','initial_state':False,'response_seconds':0,'flow_min':0,'flow_max':200,'max_head_kpa':40},
+            {'object_id':'loop-suction','type':'pipe','name':'Pump suction','max_flow_lpm':100,'pressure_drop_kpa':1},
+            {'object_id':'loop-discharge','type':'pipe','name':'Pump discharge','max_flow_lpm':100,'pressure_drop_kpa':40}]
     for attempt in range(20):
         try:
             call('/api/ready');break
@@ -35,7 +39,7 @@ def main():
         result=call(root+'/deploy','POST')
         assert len(result['containers'])==1
         objects=call(root+'/field/values')['objects']
-        assert len(objects)==5
+        assert len(objects)==len(fields)
         initial=next(item['volume_liters'] for item in objects if item['object_id']=='tank')
         tank=next(item for item in objects if item['object_id']=='tank')
         pressure=next(item for item in objects if item['object_id']=='pressure')
@@ -49,13 +53,24 @@ def main():
             {'type':'io_channel','name':'Feedback','direction':'input','data_type':'BOOL'},
             {'type':'io_channel','name':'Measure','direction':'input','data_type':'REAL','unit':'%'},
             {'type':'io_channel','name':'Tank pressure','direction':'input','data_type':'REAL','unit':'kPa'},
-        ]}}, {'node_id':'mb','device_type':'modbus-tcp','name':'Modbus','ip':'172.30.245.11','config':{'points':[
+            {'type':'io_channel','name':'Pump running','direction':'input','data_type':'BOOL','byte_offset':1,'bit_offset':1},
+            {'type':'io_channel','name':'Pump flow','direction':'input','data_type':'REAL','unit':'L/min','byte_offset':10},
+            {'type':'io_channel','name':'Pump order','direction':'output','data_type':'BOOL','byte_offset':0,'bit_offset':1},
+            {'type':'io_channel','name':'Loop level','direction':'input','data_type':'REAL','unit':'%','byte_offset':20,'min_value':0,'max_value':100},
+        ],'control_rules':[{'name':'Low loop level starts pump','input_component':'Loop level','output_component':'Pump order','mode':'below','setpoint':60,'hysteresis':5}]}}, {'node_id':'mb','device_type':'modbus-tcp','name':'Modbus','ip':'172.30.245.11','config':{'points':[
             {'type':'coil','name':'Order','address':0}, {'type':'coil','name':'Feedback','address':1}, {'type':'input_register','name':'Measure','address':0,'unit':'%'}, {'type':'input_register','name':'Tank pressure','address':1,'unit':'kPa'}
         ]}}]
         def link(cid,oid,port,node,address,command=False,conversion=None):
             f={'kind':'field','object_id':oid,'port':port};d={'kind':'device','node_id':node,'address':address}
             return {'connection_id':cid,'source':d if command else f,'target':f if command else d, **({'conversion':conversion} if conversion else {})}
-        payload['signal_connections']=[link('order','v','command','plc','DB1.DBX0.0',True),link('feedback','v','state','plc','DB1.DBX1.0'),link('measure','s','value','plc','DB1.DBD2'),link('pressure-s7','pressure','value','plc','DB1.DBD6'),link('mb-order','m','command','mb','coil:0',True),link('mb-feedback','m','state','mb','coil:1'),link('mb-measure','s','value','mb','input_register:0',conversion={'input_min':0,'input_max':100,'output_min':0,'output_max':1000}),link('pressure-mb','pressure','value','mb','input_register:1',conversion={'input_min':0,'input_max':20,'output_min':0,'output_max':1000})]
+        payload['signal_connections']=[link('order','v','command','plc','DB1.DBX0.0',True),link('feedback','v','state','plc','DB1.DBX1.0'),link('measure','s','value','plc','DB1.DBD2'),link('pressure-s7','pressure','value','plc','DB1.DBD6'),link('pump-order','loop-pump','command','plc','DB1.DBX0.1',True),link('pump-feedback','loop-pump','state','plc','DB1.DBX1.1'),link('pump-flow','loop-pump','flow','plc','DB1.DBD10'),link('mb-order','m','command','mb','coil:0',True),link('mb-feedback','m','state','mb','coil:1'),link('mb-measure','s','value','mb','input_register:0',conversion={'input_min':0,'input_max':100,'output_min':0,'output_max':1000}),link('pressure-mb','pressure','value','mb','input_register:1',conversion={'input_min':0,'input_max':20,'output_min':0,'output_max':1000})]
+        payload['process_connections']=[
+            {'connection_id':'loop-tank-suction','source':{'object_id':'loop-tank','port':'outlet'},'target':{'object_id':'loop-suction','port':'process_in'}},
+            {'connection_id':'loop-suction-pump','source':{'object_id':'loop-suction','port':'process_out'},'target':{'object_id':'loop-pump','port':'suction'}},
+            {'connection_id':'loop-pump-discharge','source':{'object_id':'loop-pump','port':'flow'},'target':{'object_id':'loop-discharge','port':'process_in'}},
+            {'connection_id':'loop-discharge-tank','source':{'object_id':'loop-discharge','port':'process_out'},'target':{'object_id':'loop-tank','port':'inlet'}},
+            {'connection_id':'tank-pressure','source':{'object_id':'tank','port':'pressure'},'target':{'object_id':'pressure','port':'measurement'}},
+        ]
         call(root,'PUT',payload);call(root+'/deploy','POST')
         call(root+'/field/tank/control','POST',{'demand_flow_lpm':12})
         snapshot=call(root+'/field/values')
@@ -76,6 +91,33 @@ try:
  else:raise AssertionError('Sensor did not reach S7 memory')
  pressure=struct.unpack('>f',raw[6:10])[0]
  assert 0 < pressure < .5, pressure
+ # Exercise the PLC's hysteresis block through its REAL input. The block drives
+ # its pump BOOL output, which the field bridge applies to the physical loop.
+ s.db_write(1,20,bytearray(struct.pack('>f',70.0)))
+ deadline=time.monotonic()+10
+ while time.monotonic()<deadline:
+  pump_running=s.db_read(1,1,1)[0]&0x02
+  if not pump_running:break
+  time.sleep(.1)
+ else:raise AssertionError('Pump did not stop above the ON/OFF high threshold')
+ s.db_write(1,20,bytearray(struct.pack('>f',55.0)))
+ deadline=time.monotonic()+10
+ while time.monotonic()<deadline:
+  running=s.db_read(1,1,1)[0]&0x02
+  flow=struct.unpack('>f',s.db_read(1,10,4))[0]
+  if running and flow>0:break
+  time.sleep(.1)
+ else:raise AssertionError('Pump running feedback did not reach S7 memory')
+ started_flow=flow
+ time.sleep(.15)
+ s.db_write(1,20,bytearray(struct.pack('>f',70.0)))
+ deadline=time.monotonic()+10
+ while time.monotonic()<deadline:
+  running=s.db_read(1,1,1)[0]&0x02
+  flow=struct.unpack('>f',s.db_read(1,10,4))[0]
+  if not running and flow==0:break
+  time.sleep(.1)
+ else:raise AssertionError('Pump stopped feedback did not reach S7 memory')
  s.db_write(1,0,bytearray([1]))
  deadline=time.monotonic()+10
  while time.monotonic()<deadline:
@@ -83,7 +125,7 @@ try:
   if feedback:break
   time.sleep(.2)
  else:raise AssertionError('Actuator feedback did not reach protocol memories')
- print(f'Real S7: sensor 50, tank pressure {pressure:.3f} kPa; command and feedback OK')
+ print(f'Real S7: sensor 50, tank pressure {pressure:.3f} kPa; pump flow {started_flow:.2f} L/min on and 0 on stop; valve command OK')
 finally:s.disconnect()
 '''
         subprocess.run(['docker','run','--rm','--network',network,'--entrypoint','python',args.s7_image,'-c',probe],check=True)

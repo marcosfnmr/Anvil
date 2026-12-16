@@ -29,6 +29,22 @@ class ScenarioScadaSample(SQLModel, table=True):
     quality: str = SqlField(default="unknown", max_length=16)
 
 
+class ScenarioScadaHistoryStatus(SQLModel, table=True):
+    """Persistent accounting for samples discarded by a SCADA runtime queue."""
+
+    __tablename__ = "scenario_scada_history_status"
+    __table_args__ = (UniqueConstraint(
+        "scenario_id", "scada_node_id", name="uq_scada_history_status",
+    ),)
+
+    id: int | None = SqlField(default=None, primary_key=True)
+    scenario_id: str = SqlField(index=True, max_length=36)
+    scada_node_id: str = SqlField(index=True, max_length=128)
+    runtime_dropped_samples: int = SqlField(default=0, ge=0)
+    total_dropped_samples: int = SqlField(default=0, ge=0)
+    counter_resets: int = SqlField(default=0, ge=0)
+
+
 class ScenarioScadaAlarmState(SQLModel, table=True):
     """Durable acknowledgement and activation time for currently active alarms."""
 
@@ -85,6 +101,7 @@ class ScadaConfigInput(BaseModel):
     target_node_ids: str = Field(default="", max_length=500)
     poll_interval_ms: StrictInt = Field(default=1000, ge=250, le=60000)
     history_capacity: StrictInt = Field(default=600, ge=1, le=10000)
+    history_retention_days: StrictInt = Field(default=0, ge=0, le=3650)
     durable_history_capacity: StrictInt = Field(default=100_000, ge=1000, le=100_000)
     durable_history_max_bytes: StrictInt = Field(default=134_217_728, ge=16_777_216, le=536_870_912)
     alarms: list[ScadaAlarmRule] = Field(default_factory=list, max_length=100)

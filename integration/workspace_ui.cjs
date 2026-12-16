@@ -6,7 +6,9 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
   const browser = await chromium.launch({ headless: true, ...(process.env.ANVIL_BROWSER_CHANNEL ? { channel: process.env.ANVIL_BROWSER_CHANNEL } : {}) });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const errors = [];
+  const requests = [];
   page.on("pageerror", (error) => errors.push(error.message));
+  page.on("request", (request) => requests.push(`${request.method()} ${new URL(request.url()).pathname}`));
   page.on("dialog", (dialog) => dialog.accept());
   const nav = (view) => page.locator(`.workspace-navigation [data-workspace-view="${view}"]`);
   async function check(view) {
@@ -74,15 +76,27 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
     await page.route(deployPath, (route) => route.fulfill({
       status: 422,
       contentType: "application/json",
-      body: JSON.stringify({ detail: [
-        { loc: ["body", "devices", 0, "config", "rack"], msg: "Invalid rack value" },
-        { loc: ["body", "devices", 0, "config", "slot"], msg: "Invalid slot value" },
-      ] }),
+      body: JSON.stringify({ detail: {
+        message: "El escenario no supera la validación previa al despliegue.",
+        errors: [
+          { path: "devices[0].config.rack", message: "Invalid rack value" },
+          { path: "devices[0].config.slot", message: "Invalid slot value" },
+        ],
+      } }),
     }));
     const failedDeploy = page.waitForResponse((response) =>
-      response.url().endsWith(`/api/scenarios/${createdScenarioId}/deploy`) && response.request().method() === "POST");
+      response.url().endsWith(`/api/scenarios/${createdScenarioId}/deploy`) && response.request().method() === "POST",
+    { timeout: 10000 });
     await page.locator("#deploy-button").click();
-    const failedDeployResponse = await failedDeploy;
+    let failedDeployResponse;
+    try {
+      failedDeployResponse = await failedDeploy;
+    } catch (error) {
+      const buttonState = await page.locator("#deploy-button").evaluate((button) => ({ disabled: button.disabled, text: button.textContent }));
+      const status = await page.locator("#scenario-status").innerText().catch(() => "unavailable");
+      const toast = await page.locator("#toast").innerText().catch(() => "unavailable");
+      throw new Error(`Deployment request was not sent: status=${status}; button=${JSON.stringify(buttonState)}; toast=${toast}; pageErrors=${errors.join(" | ")}; recentRequests=${requests.slice(-12).join(" | ")}; ${error.message}`);
+    }
     assert.equal(failedDeployResponse.status(), 422);
     await page.locator("#toast.visible").waitFor();
     const actionableError = "devices[0].config.rack: Invalid rack value · devices[0].config.slot: Invalid slot value";
@@ -98,8 +112,81 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
     assert(canvas.height > 650 && canvas.width > 900, "editor gets the full work area");
     await page.locator('.page-editor [data-workspace-view="config"]').click();
     assert.equal(await page.locator('[data-device-field="config.slot"]').inputValue(), "2");
+    const profileScenario = await (await page.request.get(`${base}/api/scenarios/${createdScenarioId}`)).json();
+    const profileDeviceId = profileScenario.devices.find((device) => device.device_type === "plc-s7")?.node_id;
+    assert(profileDeviceId, "saved scenario contains the S7 PLC used for profile export");
+    const profileCsvResponse = page.waitForResponse((response) =>
+      response.url().endsWith(`/api/scenarios/${createdScenarioId}/devices/${profileDeviceId}/profile.csv`)
+      && response.request().method() === "GET", { timeout: 10000 });
+    const profileCsvDownload = page.waitForEvent("download", { timeout: 10000 });
+    await page.locator("[data-export-device-profile-csv]").click();
+    let profileCsv, downloadedProfileMap;
+    try {
+      [profileCsv, downloadedProfileMap] = await Promise.all([profileCsvResponse, profileCsvDownload]);
+    } catch (error) {
+      const button = await page.locator("[data-export-device-profile-csv]").evaluate((element) => ({
+        html: element.outerHTML,
+        disabled: element.disabled,
+        visible: Boolean(element.getClientRects().length),
+        owner: element.closest("#inspector")?.textContent.slice(-500),
+      })).catch(() => null);
+      throw new Error(`Device profile CSV UI did not complete: button=${JSON.stringify(button)}; recentRequests=${requests.slice(-12).join(" | ")}; pageErrors=${errors.join(" | ")}; ${error.message}`);
+    }
+    assert.equal(profileCsv.status(), 200, `device profile CSV failed: ${await profileCsv.text()}`);
+    const profileCsvText = await profileCsv.text();
+    const profileJson = await (await page.request.get(`${base}/api/scenarios/${createdScenarioId}/devices/${profileDeviceId}/profile`)).json();
+    const resolvedAddresses = profileJson.resolved_mapping.map((point) => point.address);
+    assert(profileCsvText.includes("component_name") && resolvedAddresses.length > 0, "CSV includes the resolved S7 map columns and points");
+    for (const address of resolvedAddresses) assert(profileCsvText.includes(address), `CSV includes resolved address ${address}`);
+    assert.equal(downloadedProfileMap.suggestedFilename(), `anvil-device-${profileDeviceId}-map.csv`);
+    await downloadedProfileMap.delete();
+    await nav("catalog").click();
+    await page.locator('[data-node-type="field-pipe"]').click();
+    await page.locator('[data-field-prop="loss_model"]').selectOption("darcy_weisbach");
+    await page.locator('[data-field-prop="diameter_mm"]').fill("80");
+    await page.locator('[data-field-prop="length_m"]').fill("120");
+    await page.locator('[data-field-prop="roughness_mm"]').fill("0.15");
+    const pipeUpdate = page.waitForResponse((response) =>
+      response.url().endsWith(`/api/scenarios/${createdScenarioId}`)
+      && response.request().method() === "PUT");
+    await page.locator("#save-button").click();
+    const pipeUpdateResponse = await pipeUpdate;
+    assert.equal(pipeUpdateResponse.status(), 200, `geometry pipe save failed: ${await pipeUpdateResponse.text()}`);
+    const savedPipeScenario = await (await page.request.get(`${base}/api/scenarios/${createdScenarioId}`)).json();
+    const savedPipe = (savedPipeScenario.field_objects || []).find((field) => field.type === "pipe");
+    assert(savedPipe, "new process pipe is persisted by the scenario API");
+    assert.equal(savedPipe.loss_model, "darcy_weisbach");
+    assert.equal(savedPipe.diameter_mm, 80);
+    assert.equal(savedPipe.length_m, 120);
+    assert.equal(savedPipe.roughness_mm, 0.15);
     await nav("telemetry").click();
     await check("telemetry");
+    await page.locator('[data-runtime-tab="exercise"]').click();
+    await page.locator("[data-exercise-add-objective]").click();
+    await page.locator('[data-exercise-objective-index="0"][data-exercise-objective-field="kind"]')
+      .selectOption("field_value");
+    await page.locator('[data-exercise-objective-index="0"][data-exercise-objective-field="target"]')
+      .selectOption(savedPipe.object_id);
+    await page.locator('[data-exercise-objective-index="0"][data-exercise-objective-field="property"]')
+      .selectOption("pressure_drop_kpa");
+    await page.locator("[data-exercise-add-objective]").click();
+    await page.locator('[data-exercise-objective-index="1"][data-exercise-objective-field="kind"]')
+      .selectOption("field_trend");
+    await page.locator('[data-exercise-objective-index="1"][data-exercise-objective-field="target"]')
+      .selectOption(savedPipe.object_id);
+    await page.locator('[data-exercise-objective-index="1"][data-exercise-objective-field="property"]')
+      .selectOption("pressure_drop_kpa");
+    const fieldExerciseResponse = page.waitForResponse((response) =>
+      response.url().endsWith(`/api/scenarios/${createdScenarioId}/exercises`)
+      && response.request().method() === "POST");
+    await page.locator("[data-exercise-create]").click();
+    const fieldExercise = await fieldExerciseResponse;
+    assert.equal(fieldExercise.status(), 201, `field objective was rejected: ${await fieldExercise.text()}`);
+    const fieldDefinition = await fieldExercise.json();
+    assert.equal(fieldDefinition.definition.objectives[0].object_id, savedPipe.object_id);
+    assert.equal(fieldDefinition.definition.objectives[0].property, "pressure_drop_kpa");
+    assert.equal(fieldDefinition.definition.objectives[1].kind, "field_trend");
+    assert.equal(fieldDefinition.definition.objectives[1].property, "pressure_drop_kpa");
     await page.locator('[data-runtime-tab="activity"]').click();
     assert(await page.locator("#event-log").isVisible());
     await page.locator('[data-runtime-tab="capture"]').click();
@@ -162,11 +249,15 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
     assert.equal(await page.locator(".hmi-synoptic-node").count(), 3, "synoptic renders only the process objects in the selected target graph");
     assert.equal(await page.locator(".hmi-process-link").count(), 2, "synoptic renders physical connections as SVG paths");
     assert((await page.locator(".hmi-synoptic-stage").evaluate((stage) => stage.getBoundingClientRect().width)) > 600, "process diagram has a scrollable layout area");
+    await check("hmi");
     const hmiRefresh = await page.evaluate(async () => {
-      const { clearHmiInputEdited, markHmiInputEdited, updateHmiLiveView, updateHmiSynoptic } = await import("/hmi-live-view.js");
-      const output = document.createElement("div");
-      document.body.append(output);
-      const markup = (value, inputValue) => `<div class="hmi-live-grid"><article class="hmi-point" data-hmi-live-key="point:plc:DB1"><output>${value}</output><input data-hmi-value type="number" value="${inputValue}"></article></div>`;
+      const { clearHmiInputEdited, markHmiInputEdited, setHmiFreshness, updateHmiLiveView, updateHmiSynoptic } = await import("/hmi-live-view.js");
+      const panel = document.createElement("section");
+      panel.className = "hmi-console";
+      panel.innerHTML = '<p data-hmi-console-status role="status"></p><p data-hmi-read-time>Sin lecturas</p><div data-hmi-console-values></div>';
+      document.body.append(panel);
+      const output = panel.querySelector("[data-hmi-console-values]");
+      const markup = (value, inputValue, feedback = "") => `<div class="hmi-live-grid"><article class="hmi-point" data-hmi-live-key="point:plc:DB1"><output aria-label="Valor actual de Caudal">${value}</output><details><summary>Detalles</summary><span>Configuración</span></details><div data-hmi-action-feedback>${feedback}</div><input data-hmi-value type="number" value="${inputValue}"><button data-hmi-write type="button">Escribir</button><button data-hmi-ack type="button">Reconocer</button></article></div>`;
       const synopticMarkup = (value) => `<section class="hmi-synoptic"><article data-hmi-object="tank"><output>${value}</output></article></section>`;
       updateHmiLiveView(output, markup("10", "1"));
       updateHmiSynoptic(output, synopticMarkup("nivel 10"));
@@ -174,6 +265,10 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
       const card = output.querySelector(".hmi-point");
       const input = output.querySelector("input[data-hmi-value]");
       const synoptic = output.querySelector(".hmi-synoptic");
+      const details = output.querySelector("details");
+      const feedback = output.querySelector("[data-hmi-action-feedback]");
+      details.open = true;
+      feedback.textContent = "Escritura completada";
       markHmiInputEdited(input);
       input.value = "7";
       input.focus();
@@ -181,6 +276,9 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
       const retainedAcrossValuesOnlyUpdate = output.querySelector(".hmi-synoptic") === synoptic;
       updateHmiSynoptic(output, synopticMarkup("nivel 20"));
       const keptDraft = input.value === "7" && document.activeElement === input;
+      const retainedOperatorState = details.open && output.querySelector("details") === details
+        && output.querySelector("[data-hmi-action-feedback]") === feedback
+        && feedback.textContent === "Escritura completada";
       const retained = output.querySelector(".hmi-live-grid") === grid
         && output.querySelector(".hmi-point") === card
         && output.querySelector("input[data-hmi-value]") === input
@@ -190,9 +288,26 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
       clearHmiInputEdited(input);
       updateHmiLiveView(output, markup("30", "3"));
       const draftUpdatesAfterWrite = input.value === "3";
-      return { retained, keptDraft, freshValues, draftUpdatesAfterWrite, retainedAcrossValuesOnlyUpdate };
+      const control = output.querySelector("[data-hmi-value]");
+      setHmiFreshness(output, false, "Escenario detenido · despliega para actualizar.");
+      const staleControlsBlocked = control.disabled
+        && output.querySelector("[data-hmi-write]").disabled
+        && output.querySelector("[data-hmi-ack]").disabled
+        && output.dataset.stale === "true"
+        && output.querySelector(".hmi-point").classList.contains("is-stale")
+        && output.querySelector(":scope > .hmi-stale-banner")?.textContent.includes("Escenario detenido")
+        && panel.querySelector("[data-hmi-console-status]").textContent.includes("Escenario detenido");
+      setHmiFreshness(output, true);
+      const freshControlsEnabled = !control.disabled && !output.querySelector("[data-hmi-write]").disabled
+        && !output.querySelector("[data-hmi-ack]").disabled && !output.dataset.stale
+        && !output.querySelector(".hmi-point").classList.contains("is-stale")
+        && !output.querySelector(":scope > .hmi-stale-banner")
+        && panel.querySelector("[data-hmi-read-time]").textContent.startsWith("Última lectura");
+      return { retained, keptDraft, freshValues, draftUpdatesAfterWrite, retainedAcrossValuesOnlyUpdate, retainedOperatorState, staleControlsBlocked, freshControlsEnabled };
     });
-    assert.deepEqual(hmiRefresh, { retained: true, keptDraft: true, freshValues: true, draftUpdatesAfterWrite: true, retainedAcrossValuesOnlyUpdate: true }, "HMI refresh updates values without rebuilding cards, synoptic, focus or an in-progress draft");
+    assert.deepEqual(hmiRefresh, { retained: true, keptDraft: true, freshValues: true, draftUpdatesAfterWrite: true, retainedAcrossValuesOnlyUpdate: true, retainedOperatorState: true, staleControlsBlocked: true, freshControlsEnabled: true }, "HMI refresh updates values without rebuilding cards, synoptic, focus, open details, action feedback or an in-progress draft; stale controls lock and recover with freshness");
+    assert.equal(await page.getByRole("status", { name: "Valor actual de Caudal" }).count(), 1, "screen readers can identify the HMI point value after live refresh");
+    await page.locator(".hmi-console").last().evaluate((panel) => panel.remove());
     await nav("catalog").click();
     await page.locator('[data-node-type="attacker-station"]').click();
     await nav("editor").click();
@@ -213,7 +328,7 @@ const base = process.env.ANVIL_BASE_URL || "http://127.0.0.1:8004";
     const clipped = await page.locator('.page-config input, .page-config select').evaluateAll((fields) => fields.filter((field) => field.getClientRects().length && field.getBoundingClientRect().right > innerWidth).map((field) => field.outerHTML));
     assert.deepEqual(clipped, [], "mobile form controls fit the viewport");
     assert.deepEqual(errors, []);
-    console.log(`Workspace UI OK: full views, HMI selection, participant station opt-in, desktop dimensions, drafts, keyboard, activity and mobile controls${process.env.ANVIL_AXE_PATH ? " plus axe accessibility audit" : ""}.`);
+    console.log(`Workspace UI OK: full views, HMI selection, participant station opt-in, device-profile CSV download, desktop dimensions, drafts, keyboard, activity and mobile controls${process.env.ANVIL_AXE_PATH ? " plus axe accessibility audit" : ""}.`);
   } finally {
     await browser.close();
   }

@@ -38,11 +38,19 @@ class DigitalField(FieldBase):
     initial_state: StrictBool = False
 
 
-class ActuatorField(FieldBase):
-    type: Literal["valve", "motor"]
+class ActuatorBase(FieldBase):
     initial_state: StrictBool = False
     response_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
     flow_rate_lpm: float = Field(default=50, gt=0, le=3.4e38, allow_inf_nan=False)
+
+
+class ActuatorField(ActuatorBase):
+    type: Literal["motor"]
+
+
+class ValveField(ActuatorBase):
+    type: Literal["valve"]
+    pressure_drop_kpa: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
 
 
 class AnalogField(FieldBase):
@@ -59,11 +67,12 @@ class AnalogField(FieldBase):
         return self
 
 
-class PumpField(ActuatorField):
+class PumpField(ActuatorBase):
     type: Literal["pump"]
     flow_min: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
     flow_max: float = Field(default=100, ge=0, le=3.4e38, allow_inf_nan=False)
     max_head_kpa: float = Field(default=100, ge=0, le=3.4e38, allow_inf_nan=False)
+    curve_model: Literal["constant_head", "quadratic"] = "constant_head"
     unit: str = "L/min"
 
     @model_validator(mode="after")
@@ -87,6 +96,15 @@ class ProportionalValveField(FieldBase):
     initial_opening_pct: float = Field(default=0, ge=0, le=100, allow_inf_nan=False)
     response_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
     flow_rate_lpm: float = Field(default=50, gt=0, le=3.4e38, allow_inf_nan=False)
+    pressure_drop_kpa: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
+
+
+class HeaterField(FieldBase):
+    """On/off process heater with a configured thermal power output."""
+    type: Literal["heater"]
+    initial_state: StrictBool = False
+    response_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
+    max_power_kw: float = Field(default=5, gt=0, le=100000, allow_inf_nan=False)
 
 
 class TankField(FieldBase):
@@ -97,6 +115,10 @@ class TankField(FieldBase):
     outlet_flow_lpm: float = Field(default=50, ge=0, le=3.4e38, allow_inf_nan=False)
     leak_flow_lpm: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
     demand_flow_lpm: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
+    initial_temperature_c: float = Field(default=20, ge=-273.15, le=1000, allow_inf_nan=False)
+    feed_temperature_c: float = Field(default=20, ge=-273.15, le=1000, allow_inf_nan=False)
+    ambient_temperature_c: float = Field(default=20, ge=-273.15, le=1000, allow_inf_nan=False)
+    heat_loss_rate_per_min: float = Field(default=0, ge=0, le=1000, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def valid_capacity(self):
@@ -106,24 +128,51 @@ class TankField(FieldBase):
 
 
 class PipeField(FieldBase):
-    """Process pipe with a maximum flow and nominal head loss at that flow."""
+    """Process pipe with nominal or geometry-derived Darcy-Weisbach resistance."""
     type: Literal["pipe"]
     max_flow_lpm: float = Field(default=100, gt=0, le=3.4e38, allow_inf_nan=False)
     pressure_drop_kpa: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
+    elevation_change_m: float = Field(default=0, ge=-10000, le=10000, allow_inf_nan=False)
+    loss_model: Literal["nominal", "darcy_weisbach"] = "nominal"
+    diameter_mm: float = Field(default=50, gt=0, le=10000, allow_inf_nan=False)
+    length_m: float = Field(default=10, gt=0, le=1000000, allow_inf_nan=False)
+    roughness_mm: float = Field(default=0.045, ge=0, le=1000, allow_inf_nan=False)
+    minor_loss_coefficient: float = Field(default=0, ge=0, le=1e6, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_hydraulic_geometry(self):
+        if self.loss_model == "darcy_weisbach":
+            if self.roughness_mm >= self.diameter_mm:
+                raise ValueError("roughness_mm must be smaller than diameter_mm")
+            if self.max_flow_lpm > 1000000:
+                raise ValueError("max_flow_lpm must not exceed 1000000 with Darcy-Weisbach")
+        return self
 
 
 class FlowSplitterField(FieldBase):
     """Configured process distributor with a conserved two-way split."""
     type: Literal["flow_splitter"]
     split_ratio_pct: float = Field(default=50, ge=0, le=100, allow_inf_nan=False)
+    split_mode: Literal["ratio", "pressure_balanced"] = "ratio"
 
 
 class FlowMixerField(FieldBase):
-    """Two-inlet process collector which sums incoming flow."""
+    """Two-inlet process collector with optional quadratic pressure loss."""
     type: Literal["flow_mixer"]
+    pressure_drop_kpa: float = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
+    reference_flow_lpm: float = Field(default=100, gt=0, le=3.4e38, allow_inf_nan=False)
 
 
-FieldObject = Annotated[DigitalField | ActuatorField | AnalogField | PumpField | VariableSpeedDriveField | ProportionalValveField | TankField | PipeField | FlowSplitterField | FlowMixerField, Field(discriminator="type")]
+class ReactorField(FieldBase):
+    """Ideal isothermal CSTR with a first-order concentration decay model."""
+    type: Literal["reactor"]
+    volume_liters: float = Field(default=1000, gt=0, le=3.4e38, allow_inf_nan=False)
+    initial_concentration_mg_l: float = Field(default=100, ge=0, le=3.4e38, allow_inf_nan=False)
+    feed_concentration_mg_l: float = Field(default=100, ge=0, le=3.4e38, allow_inf_nan=False)
+    reaction_rate_per_min: float = Field(default=0.1, ge=0, le=3.4e38, allow_inf_nan=False)
+
+
+FieldObject = Annotated[DigitalField | ActuatorField | ValveField | AnalogField | PumpField | VariableSpeedDriveField | ProportionalValveField | HeaterField | TankField | PipeField | FlowSplitterField | FlowMixerField | ReactorField, Field(discriminator="type")]
 
 
 class FieldEndpoint(BaseModel):
@@ -210,7 +259,15 @@ def field_ports(item: FieldBase) -> list[dict]:
             {"port": "flow", "direction": "output", "data_type": "REAL", "unit": "L/min", "min_value": 0, "max_value": item.max_flow_lpm},
             {"port": "fault", "direction": "output", "data_type": "BOOL", "unit": ""},
         ]
-    if item.type in {"pipe", "flow_splitter", "flow_mixer"}:
+    if item.type == "heater":
+        return [
+            {"port": "command", "direction": "input", "data_type": "BOOL", "unit": ""},
+            {"port": "state", "direction": "output", "data_type": "BOOL", "unit": ""},
+            {"port": "heat", "direction": "output", "data_type": "REAL", "unit": "kW",
+             "min_value": 0, "max_value": item.max_power_kw},
+            {"port": "fault", "direction": "output", "data_type": "BOOL", "unit": ""},
+        ]
+    if item.type in {"pipe", "flow_splitter", "flow_mixer", "reactor"}:
         return []
     ports = [
         {"port": "command", "direction": "input", "data_type": "BOOL", "unit": ""},
@@ -223,6 +280,12 @@ def field_ports(item: FieldBase) -> list[dict]:
 
 
 def process_ports(item: FieldBase) -> list[dict]:
+    if item.type in {"valve", "proportional_valve"}:
+        return [
+            {"port": "process_in", "direction": "input", "data_type": "REAL", "unit": "L/min"},
+            {"port": "process_out", "direction": "output", "data_type": "REAL", "unit": "L/min"},
+            {"port": "pressure", "direction": "output", "data_type": "REAL", "unit": "kPa"},
+        ]
     if item.type == "flow_splitter":
         return [
             {"port": "process_in", "direction": "input", "data_type": "REAL", "unit": "L/min"},
@@ -237,6 +300,12 @@ def process_ports(item: FieldBase) -> list[dict]:
             {"port": "process_out", "direction": "output", "data_type": "REAL", "unit": "L/min"},
             {"port": "pressure", "direction": "output", "data_type": "REAL", "unit": "kPa"},
         ]
+    if item.type == "reactor":
+        return [
+            {"port": "process_in", "direction": "input", "data_type": "REAL", "unit": "L/min"},
+            {"port": "process_out", "direction": "output", "data_type": "REAL", "unit": "L/min"},
+            {"port": "concentration", "direction": "output", "data_type": "REAL", "unit": "mg/L"},
+        ]
     if item.type == "pipe":
         return [
             {"port": "process_in", "direction": "input", "data_type": "REAL", "unit": "L/min"},
@@ -245,6 +314,7 @@ def process_ports(item: FieldBase) -> list[dict]:
         ]
     if item.type == "pump":
         return [
+            {"port": "suction", "direction": "input", "data_type": "REAL", "unit": "L/min"},
             {"port": "flow", "direction": "output", "data_type": "REAL", "unit": item.unit},
             {"port": "pressure", "direction": "output", "data_type": "REAL", "unit": "kPa"},
         ]
@@ -266,10 +336,14 @@ def process_ports(item: FieldBase) -> list[dict]:
     if item.type == "tank":
         return [
             {"port": "inlet", "direction": "input", "data_type": "REAL", "unit": "L/min"},
+            {"port": "heat_input", "direction": "input", "data_type": "REAL", "unit": "kW"},
             {"port": "outlet", "direction": "output", "data_type": "REAL", "unit": "L/min"},
             {"port": "level", "direction": "output", "data_type": "REAL", "unit": "%"},
             {"port": "pressure", "direction": "output", "data_type": "REAL", "unit": "kPa"},
+            {"port": "temperature", "direction": "output", "data_type": "REAL", "unit": "°C"},
         ]
+    if item.type == "heater":
+        return [{"port": "heat", "direction": "output", "data_type": "REAL", "unit": "kW"}]
     if item.type == "analog_sensor":
         return [{"port": "measurement", "direction": "input", "data_type": "REAL", "unit": item.unit}]
     return []
@@ -295,11 +369,12 @@ def validate_process_connections(objects, connections):
         if identity in inputs:
             raise ValueError("a physical process input can have only one source")
         inputs.add(identity)
-        if link.source.port == "outlet":
+        measurement_tap = target_item.type == "analog_sensor" and link.target.port == "measurement"
+        if link.source.port == "outlet" and not measurement_tap:
             if link.source.object_id in outgoing_tank:
                 raise ValueError("a tank outlet may feed only one valve in this process model")
             outgoing_tank.add(link.source.object_id)
-        if link.source.port in {"flow", "process_out"}:
+        if link.source.port in {"flow", "process_out", "heat"} and not measurement_tap:
             # Pumps and drives may feed parallel process branches. Their
             # aggregate flow is conserved by the field runtime. Intermediate
             # components still have a single outlet to avoid implicit splits.
@@ -310,8 +385,8 @@ def validate_process_connections(objects, connections):
             flow_sources.add(identity)
         if target_item.type == "analog_sensor" and target_item.simulation.mode != "process":
             raise ValueError("an analog sensor with a process connection must use process simulation")
-        if link.source.port in {"level", "pressure"} and target_item.type != "analog_sensor":
-            raise ValueError("tank level or pressure can connect only to an analog sensor")
+        if link.source.port in {"level", "pressure", "temperature"} and target_item.type != "analog_sensor":
+            raise ValueError("tank level, pressure or temperature can connect only to an analog sensor")
 
     connected_sensors = {link.target.object_id for link in connections if link.target.port == "measurement"}
     for item in objects:

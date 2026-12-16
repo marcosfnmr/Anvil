@@ -24,6 +24,11 @@ def preview_field_extraction(scenario, runtime_devices):
         "Preview only: no existing scenario or PLC configuration has been modified.",
         "To migrate, use POST /api/scenarios/{id}/field-migration-copy. It creates a stopped copy with independent field objects and I/O channels; the source scenario remains unchanged.",
     ]
+    if scenario.field_runtime.zone_id:
+        warnings.append(
+            f"The central field runtime is configured in '{scenario.field_runtime.zone_id}'. "
+            "Objects retain their PLC zone; cross-zone routes in the copy start blocked and require explicit operator approval."
+        )
     for device in scenario.devices:
         if device.device_type != "plc-s7":
             continue
@@ -49,9 +54,10 @@ def preview_field_extraction(scenario, runtime_devices):
             while object_id in reserved:
                 object_id += "-copy"
             reserved.add(object_id)
-            value = component.model_dump(mode="json")
+            value = component.model_dump(mode="json", exclude_none=True)
             value.pop("db", None)
             value["object_id"] = object_id
+            value["zone_id"] = device.zone_id
             objects.append(value)
             actuator = component.type in {"valve", "motor", "pump"}
             field = {"kind": "field", "object_id": object_id, "port": "command" if actuator else "value" if component.type == "analog_sensor" else "state"}
@@ -114,27 +120,30 @@ def build_field_migration_copy(scenario, runtime_devices, *, name: str | None = 
     if not legacy_devices:
         raise ValueError("This scenario has no legacy PLC field components to migrate")
 
-    if len(existing_linked_zones) > 1:
+    configured_runtime_zone = scenario.field_runtime.zone_id
+    if configured_runtime_zone is None and len(existing_linked_zones) > 1:
         raise ValueError("Connected field objects span multiple zones and cannot share one field runtime")
-    field_zone = next(iter(existing_linked_zones), None)
+    field_zone = configured_runtime_zone or next(iter(existing_linked_zones), None)
     if field_zone is None:
         configured_field_zones = {item.zone_id for item in scenario.field_objects}
         if configured_field_zones:
-            if len(configured_field_zones) > 1:
+            if configured_runtime_zone is None and len(configured_field_zones) > 1:
                 raise ValueError("Field objects span multiple zones; select one field runtime zone before migration")
-            field_zone = next(iter(configured_field_zones))
+            field_zone = configured_runtime_zone or next(iter(configured_field_zones))
         else:
             legacy_zones = {device.zone_id for device in legacy_devices}
-            if len(legacy_zones) > 1:
+            if configured_runtime_zone is None and len(legacy_zones) > 1:
                 raise ValueError("Legacy PLC components span multiple zones; migrate them in same-zone copies")
-            field_zone = next(iter(legacy_zones), "default")
+            field_zone = configured_runtime_zone or next(iter(legacy_zones), "default")
 
-    for device in legacy_devices:
-        if device.zone_id != field_zone:
-            raise ValueError(
-                f"PLC '{device.name}' is in zone '{device.zone_id}' but the field runtime will be in "
-                f"'{field_zone}'; move the PLC/field objects into one zone or connect them manually after migration"
-            )
+    if configured_runtime_zone is not None:
+        for link in preview["signal_connections"]:
+            device_endpoint = link["source"] if link["source"]["kind"] == "device" else link["target"]
+            device = next((item for item in scenario.devices if item.node_id == device_endpoint["node_id"]), None)
+            if device and device.zone_id != field_zone and link.get("route_enabled") is None:
+                # Migration preserves wiring but makes crossing links explicitly
+                # blocked. The operator can enable each gateway in the inspector.
+                link["route_enabled"] = False
 
     channel_ids = {
         component.channel_id
@@ -146,7 +155,7 @@ def build_field_migration_copy(scenario, runtime_devices, *, name: str | None = 
     used_generated_field_ids: set[str] = set()
     migrated_components: dict[str, list[dict]] = {}
     for device in scenario.devices:
-        serialized = [item.model_dump(mode="json") for item in device.config.components]
+        serialized = [item.model_dump(mode="json", exclude_none=True) for item in device.config.components]
         if device.device_type != "plc-s7":
             migrated_components[device.node_id] = serialized
             continue
@@ -160,7 +169,7 @@ def build_field_migration_copy(scenario, runtime_devices, *, name: str | None = 
             component_points = points[cursor:cursor + width]
             cursor += width
             if component_type not in {"valve", "motor", "digital_input", "alarm", "pump", "analog_sensor"}:
-                converted.append(component.model_dump(mode="json"))
+                converted.append(component.model_dump(mode="json", exclude_none=True))
                 continue
             if len(component_points) != width:
                 raise ValueError(f"Could not resolve all S7 addresses for '{device.node_id}/{component.name}'")
@@ -213,7 +222,7 @@ def build_field_migration_copy(scenario, runtime_devices, *, name: str | None = 
                 if proposed is None:
                     raise ValueError(f"Could not create a field object for '{device.node_id}/{component.name}'")
                 used_generated_field_ids.add(proposed["object_id"])
-                proposed["zone_id"] = field_zone
+                proposed["zone_id"] = device.zone_id if configured_runtime_zone is not None else field_zone
         migrated_components[device.node_id] = converted
 
     devices = []
@@ -232,5 +241,6 @@ def build_field_migration_copy(scenario, runtime_devices, *, name: str | None = 
         "process_connections": preview["process_connections"],
         "network_routes": [item.model_dump(mode="json") for item in scenario.network_routes],
         "network_connections": [item.model_dump(mode="json") for item in scenario.network_connections],
+        "field_runtime": {**scenario.field_runtime.model_dump(mode="json"), "zone_id": field_zone if network_model.zones else None},
     }
     return ScenarioCreate.model_validate(payload)

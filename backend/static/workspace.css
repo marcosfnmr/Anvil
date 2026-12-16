@@ -123,6 +123,90 @@ html, body { min-width: 0; height: 100%; overflow: hidden; }
 .hmi-synoptic-reading small { display: block; color: var(--muted); font-size: 10px; }
 .hmi-synoptic-relations summary { color: var(--muted); cursor: pointer; }
 .hmi-synoptic-relations ul { display: grid; gap: 6px; padding-left: 22px; color: var(--muted); font-size: 12px; }
+
+/* Telemetry: device groups with a consistent signal / value / state reading order. */
+.page-telemetry { gap: 10px; }
+.page-telemetry .page-heading { min-height: 42px; }
+.page-telemetry .page-heading h1 { font-size: 26px; }
+.page-telemetry .page-heading p { margin-top: 4px; font-size: 13px; }
+.page-telemetry .runtime-panel { border-color: #304052; background: #0e151e; }
+.page-telemetry .runtime-header { min-height: 54px; padding: 8px 14px; }
+.page-telemetry .runtime-tabs { flex: 1; }
+.page-telemetry .runtime-tab { min-height: 36px; padding: 7px 12px; font-size: 12px; }
+.page-telemetry .runtime-connection { padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; background: #141e29; font-size: 11px; }
+.page-telemetry .runtime-view.telemetry-view { display: flex; flex-direction: column; gap: 0; padding: 0 22px 20px; }
+.page-telemetry .runtime-view.telemetry-view[hidden] { display: none; }
+.telemetry-overview { display: flex; min-height: 46px; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); }
+.page-telemetry .value-status { display: flex; align-items: center; gap: 7px; padding: 0; color: var(--muted); font-size: 12px; }
+.page-telemetry .value-status::before { width: 7px; height: 7px; border-radius: 50%; background: #778493; content: ""; }
+.page-telemetry .value-status.live::before { background: #55d18b; box-shadow: 0 0 0 3px #55d18b22; }
+.page-telemetry .value-status.error::before { background: #ff6b68; box-shadow: 0 0 0 3px #ff6b6822; }
+.telemetry-count { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.telemetry-toolbar { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(170px, 220px) minmax(150px, 180px); gap: 9px; padding: 14px 0; }
+.telemetry-toolbar label { min-width: 0; }
+.telemetry-toolbar input, .telemetry-toolbar select { min-height: 40px; border-color: #344354; border-radius: 8px; background: #121d28; font-size: 12px; }
+.telemetry-toolbar input:focus-visible, .telemetry-toolbar select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.telemetry-columns { display: grid; grid-template-columns: minmax(180px, 1.5fr) minmax(130px, .9fr) minmax(120px, .8fr) 86px; gap: 14px; padding: 9px 14px; border-bottom: 1px solid var(--line-bright); color: #95a5b7; font-size: 10px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
+.telemetry-groups { display: grid; grid-template-columns: minmax(0, 1fr) !important; align-content: start; flex: 1; gap: 14px !important; min-height: 0; padding-top: 12px; }
+.telemetry-device-group { min-width: 0; border: 1px solid #2b3948; border-radius: 11px; background: #111a24; }
+.telemetry-device-group[hidden] { display: none; }
+.telemetry-device-heading { display: flex; min-height: 50px; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-bottom: 1px solid #283545; background: #151f2b; }
+.telemetry-device-heading > div { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.telemetry-device-heading strong { overflow: hidden; color: #edf2f4; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.telemetry-device-heading span { padding: 3px 7px; border: 1px solid #34465a; border-radius: 999px; color: #aebdcd; font-size: 10px; white-space: nowrap; }
+.telemetry-device-heading small { flex: 0 0 auto; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.telemetry-device-rows { display: grid; }
+.page-telemetry .io-point { display: grid; grid-template-columns: minmax(180px, 1.5fr) minmax(130px, .9fr) minmax(120px, .8fr) 86px; align-items: center; gap: 14px; min-height: 64px; margin: 0; padding: 10px 14px; border: 0; border-bottom: 1px solid #25313e; border-radius: 0; background: transparent; }
+.page-telemetry .io-point:last-child { border-bottom: 0; }
+.page-telemetry .io-point[hidden] { display: none; }
+.telemetry-signal { display: grid; min-width: 0; gap: 5px; }
+.telemetry-signal strong { overflow: hidden; color: #e6edf4; font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.telemetry-signal small { display: flex; flex-wrap: wrap; gap: 7px; color: #8798aa; font-size: 10px; }
+.telemetry-signal code { color: #acbfd1; font: 10px ui-monospace, SFMono-Regular, Consolas, monospace; }
+.page-telemetry .io-point-value { display: block; overflow-wrap: anywhere; color: #f2f6fa; font: 600 17px/1.2 ui-monospace, SFMono-Regular, Consolas, monospace; text-align: left; font-variant-numeric: tabular-nums; }
+.telemetry-state { display: flex; align-items: center; gap: 7px; min-width: 0; color: #b5c1ce; font-size: 11px; }
+.telemetry-state-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #778493; }
+.page-telemetry .io-point[data-quality="good"] .telemetry-state-dot { background: #55d18b; }
+.page-telemetry .io-point[data-quality="stale"] .telemetry-state-dot { background: #f1b950; }
+.page-telemetry .io-point[data-quality="error"] .telemetry-state-dot { background: #ff6b68; }
+.page-telemetry .io-point[data-quality="good"] .io-quality { color: #7bddaa; }
+.page-telemetry .io-point[data-quality="stale"] .io-quality { color: #f1c66f; }
+.page-telemetry .io-point[data-quality="error"] .io-quality { color: #ff9996; }
+.page-telemetry .io-point-details { position: relative; justify-self: end; border: 0; color: #bac7d4; font-size: 11px; }
+.page-telemetry .io-point-details[open] { z-index: 5; }
+.page-telemetry .io-point-details summary { padding: 6px 8px; border-radius: 6px; list-style-position: inside; white-space: nowrap; }
+.page-telemetry .io-point-details summary:hover { background: #1d2a38; color: #fff; }
+.page-telemetry .io-point-detail-body { position: absolute; top: calc(100% + 4px); right: 0; z-index: 2; width: min(360px, calc(100vw - 48px)); min-width: min(280px, calc(100vw - 48px)); margin-top: 0; padding: 12px; border: 1px solid #3b4d62; border-radius: 9px; background: #172231; box-shadow: 0 10px 28px #0008; }
+.page-telemetry .point-error { margin: 0; font-size: 11px; }
+.page-telemetry .io-point-metadata { gap: 8px 14px; color: var(--muted); }
+.page-telemetry .io-point-metadata code { color: var(--text); }
+.telemetry-empty-state { display: grid; min-height: 240px; height: 100%; align-content: center; justify-items: center; gap: 8px; padding: 24px 20px; border: 1px dashed #3a4b5e; border-radius: 12px; color: var(--muted); text-align: center; }
+.telemetry-empty-state[hidden] { display: none; }
+.telemetry-empty-state > span { color: var(--accent); font-size: 28px; }
+.telemetry-empty-state strong { color: var(--text); font-size: 15px; }
+.telemetry-empty-state p { max-width: 48ch; margin: 0; font-size: 12px; line-height: 1.5; }
+@media (max-width: 760px) {
+  .page-telemetry .runtime-view.telemetry-view { padding: 0 12px 14px; }
+  .telemetry-toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .telemetry-search { grid-column: 1 / -1; }
+  .telemetry-columns { display: none; }
+  .page-telemetry .io-point { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; padding: 12px; }
+  .telemetry-signal { grid-column: 1; grid-row: 1; }
+  .page-telemetry .io-point-value { grid-column: 2; grid-row: 1; text-align: right; }
+  .telemetry-state { grid-column: 1; grid-row: 2; }
+  .page-telemetry .io-point-details { grid-column: 2; grid-row: 2; }
+  .page-telemetry .io-point-detail-body { width: min(320px, calc(100vw - 48px)); min-width: 0; }
+}
+@media (max-width: 520px) {
+  .page-telemetry .page-heading { align-items: flex-start; }
+  .page-telemetry .page-heading .page-actions .button { padding: 8px 10px; font-size: 11px; }
+  .page-telemetry .runtime-header { align-items: flex-start; flex-direction: column; gap: 7px; }
+  .page-telemetry .runtime-tabs { width: 100%; }
+  .page-telemetry .runtime-connection { align-self: flex-start; }
+  .telemetry-toolbar { grid-template-columns: 1fr; }
+  .telemetry-search { grid-column: auto; }
+  .telemetry-device-heading > div { align-items: flex-start; flex-direction: column; gap: 4px; }
+}
 .runtime-panel { flex: 1; flex-basis: auto; min-height: 0; max-height: none; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #0e151e; }
 .runtime-header { padding: 16px 20px; }
 .runtime-tabs { gap: 8px; }
@@ -137,6 +221,8 @@ html, body { min-width: 0; height: 100%; overflow: hidden; }
 [data-link-status] { color: var(--muted); }
 [data-link-status][data-quality="good"] { color: #85e6b0; }
 [data-link-status][data-quality="stale"] { color: #ffd083; }
+[data-link-status][data-quality="waiting"] { color: #c4d5e4; }
+[data-link-status][data-quality="error"] { color: #ff9b9b; }
 .hmi-quality[data-quality="out_of_range"] { display: block; color: #ff9b8e; font-weight: 700; }
 .events-section { display: block; }
 .events-section .section-heading { margin-bottom: 20px; }
@@ -247,6 +333,102 @@ body[data-workspace="editor"] .zone-editor summary { padding-block: 4px; }
 .hmi-console-values { scrollbar-gutter: stable; }
 .hmi-console-values[aria-busy="true"] { cursor: progress; }
 .hmi-refresh-error { margin: 0; padding: 8px 12px; border: 1px solid #745045; border-radius: 8px; color: #ffd0c4; background: #2a1b1a; }
+
+/* HMI operator dashboard: live process first, then alarm state and grouped signals. */
+.page-hmi { min-width: 0; }
+.page-hmi > .page-heading { flex: 0 0 auto; }
+.hmi-console { gap: 12px; padding: clamp(12px, 1.6vw, 22px); }
+.hmi-console-toolbar { align-items: center; }
+.hmi-console-toolbar h2 { font-size: 18px; }
+.hmi-console-toolbar p { margin-top: 4px; font-size: 12px; }
+.hmi-console-controls { display: flex; align-items: end; gap: 9px; }
+.hmi-console-controls label { min-width: 180px; }
+.hmi-console-controls select { min-height: 38px; }
+.hmi-console-statusline { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 28px; }
+.hmi-console-status { font-size: 12px; line-height: 1.4; }
+.hmi-console-freshness { margin: 0; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hmi-console-values { display: grid; align-content: start; gap: 14px; }
+.hmi-console-values .hmi-live-grid { grid-template-columns: minmax(0, 1fr); }
+.hmi-console-values:empty { flex: 0 0 auto; min-height: 0; border: 0; }
+.hmi-synoptic { order: -1; margin: 0; padding: 14px; }
+.hmi-synoptic header p { max-width: 80ch; font-size: 12px; }
+.hmi-synoptic-viewport { max-height: min(48vh, 520px); }
+.hmi-live-grid { display: grid; gap: 14px; }
+.hmi-live-grid > section { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: #111a24; }
+.hmi-live-grid > section > header { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.hmi-live-grid > section > header h3 { margin: 0; font-size: 16px; }
+.hmi-live-grid > section > header > span { color: var(--muted); font-size: 11px; }
+.hmi-alarm-count { margin-left: auto; padding: 4px 9px; border: 1px solid #38495b; border-radius: 999px; background: #182431; color: #c5d2df !important; font-weight: 700; }
+.hmi-alarm-count.has-active { border-color: #873f43; background: #381e25; color: #ffaaa8 !important; }
+.hmi-alarm-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 8px; }
+.hmi-device-group { min-width: 0; margin-top: 10px; border: 1px solid #2b3948; border-radius: 10px; overflow: visible; background: #0e151e; }
+.hmi-device-group > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 38px; padding: 8px 12px; border-bottom: 1px solid #263342; background: #151f2b; }
+.hmi-device-group > header h4 { margin: 0; overflow: hidden; color: #e5edf4; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.hmi-device-group > header span { flex: 0 0 auto; color: #98a9ba; font-size: 10px; }
+.hmi-device-points { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 8px; padding: 8px; }
+.hmi-console-values .hmi-point { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; min-width: 0; min-height: 0; padding: 12px; border-color: #2b3948; border-radius: 9px; background: #141e29; }
+.hmi-point-main { display: grid; min-width: 0; gap: 5px; }
+.hmi-point-main > strong { overflow: hidden; color: #edf3f7; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.hmi-access, .hmi-alarm-source { justify-self: start; color: #9eacba; font-size: 10px; }
+.hmi-access.is-writable { color: #8bc9ff; }
+.hmi-console-values .hmi-point output { color: #f4f7fa; font-size: clamp(17px, 2vw, 22px); text-align: right; font-variant-numeric: tabular-nums; }
+.hmi-console-values .hmi-point > .hmi-command-wrap { display: flex; grid-column: 1 / -1; justify-content: flex-end; align-items: center; gap: 8px; }
+.hmi-command { gap: 8px; color: #c6d3df; font-size: 11px; }
+.hmi-command input[type=number] { width: 110px; min-height: 36px; }
+.hmi-command input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+.hmi-point .tiny-button { min-height: 34px; padding: 6px 12px; }
+.hmi-readonly { grid-column: 1 / -1; justify-self: end; color: #9eacba; font-size: 10px; }
+.hmi-point-details { grid-column: 1 / -1; position: relative; justify-self: start; color: #aebdcb; font-size: 11px; }
+.hmi-point-details summary { cursor: pointer; list-style-position: inside; }
+.hmi-point-details summary:focus-visible, .hmi-history > summary:focus-visible { outline: 2px solid #84c7ff; outline-offset: 2px; border-radius: 4px; }
+.hmi-point-detail-body { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 3; width: min(330px, calc(100vw - 72px)); padding: 10px 12px; border: 1px solid #40546a; border-radius: 8px; background: #192431; box-shadow: 0 10px 24px #0008; }
+.hmi-point-detail-body dl { display: grid; gap: 8px; margin: 0; }
+.hmi-point-detail-body dl > div { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 10px; }
+.hmi-point-detail-body dt { color: #93a4b5; }
+.hmi-point-detail-body dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: #e0e8ef; }
+.hmi-point-detail-body code { color: #bfe2ff; }
+.hmi-action-feedback { grid-column: 1 / -1; min-height: 0; margin: 0; color: #88dbad; font-size: 11px; }
+.hmi-action-feedback:empty { display: none; }
+.hmi-quality { grid-column: 1 / -1; margin: 0; color: #ffb981; font-size: 11px; }
+.hmi-quality[data-quality="good"] { color: #82d9a7; }
+.hmi-quality[data-quality="stale"] { color: #f1c66f; }
+.hmi-quality[data-quality="error"] { color: #ff9996; }
+.hmi-alarm-point { border-color: #554039 !important; background: #211b1b !important; }
+.hmi-alarm-point.is-alarm-active { border-color: #8e4446 !important; background: #2a1c21 !important; }
+.hmi-alarm-point.is-alarm-active .hmi-point-main > strong { color: #ffaaa8; }
+.hmi-alarm-point > output { font-size: 14px !important; }
+.hmi-alarm-context { grid-column: 1 / -1; color: #aab5c0; font-size: 10px; }
+.hmi-alarm-state { justify-self: end; color: #c5d2df; font-size: 11px; }
+.hmi-history { margin-top: 10px; border-top: 1px solid #2e3b49; padding-top: 10px; }
+.hmi-history > summary { display: flex; justify-content: space-between; gap: 10px; color: #aebdcb; font-size: 11px; cursor: pointer; }
+.hmi-history > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 8px; margin-top: 9px; }
+.hmi-history-point { background: #101821 !important; }
+.hmi-history-point > small { grid-column: 1 / -1; color: #92a0ae; font-size: 10px; }
+.hmi-empty-state { margin: 0; padding: 14px; border: 1px dashed #3a4b5e; border-radius: 8px; color: #aebdcb; font-size: 12px; }
+.hmi-console-values[data-stale="true"] .hmi-point { opacity: .68; }
+.hmi-console-values[data-stale="true"] .hmi-point output { color: #b5bec7; }
+.hmi-synoptic.is-stale { opacity: .62; filter: grayscale(.45); }
+.hmi-console-values .hmi-stale-banner { position: sticky; top: 0; z-index: 5; padding: 10px 13px; border: 1px solid #936b32; border-radius: 9px; background: #332819; color: #ffe0a3; font-size: 12px; font-weight: 700; }
+.hmi-console-values[data-stale="true"] .hmi-command-wrap,
+.hmi-console-values[data-stale="true"] [data-hmi-ack] { pointer-events: none; }
+.hmi-console-values [disabled] { cursor: not-allowed; opacity: .55; }
+@media (max-width: 760px) {
+  .page-hmi { overflow: auto; }
+  .hmi-console { flex: 0 0 auto; }
+  .hmi-console-toolbar { align-items: stretch; }
+  .hmi-console-controls { align-items: end; }
+  .hmi-console-controls label { flex: 1; min-width: 0; }
+  .hmi-console-values .hmi-live-grid { grid-template-columns: 1fr; }
+  .hmi-synoptic-viewport { max-height: 42vh; }
+}
+@media (max-width: 520px) {
+  .hmi-console-controls { align-items: stretch; flex-direction: column; }
+  .hmi-console-controls label, .hmi-console-controls select { width: 100%; }
+  .hmi-console-statusline { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .hmi-console-values .hmi-point { padding: 10px; }
+  .hmi-device-points, .hmi-alarm-list, .hmi-history > div { grid-template-columns: 1fr; }
+  .hmi-console-values .hmi-live-grid > section { padding: 10px; }
+}
 @media (max-height: 680px) and (min-width: 761px) {
   body[data-workspace="editor"] .app-shell { grid-template-rows: 48px minmax(0, 1fr); }
   body[data-workspace="editor"] .topbar { padding-block: 2px; }
@@ -286,12 +468,46 @@ body[data-workspace="editor"] .page-editor .page-actions .button { white-space: 
 }
 }
 
-.catalog-group { grid-column: 1 / -1; }
-.catalog-group h2 { margin: 0 0 8px; font-size: 20px; }
-.catalog-group p { margin: 0; color: var(--muted); }
+.palette-section .node-palette { display: block; }
+.catalog-controls { display: grid; gap: 14px; margin-bottom: 26px; }
+.catalog-search { display: grid; gap: 7px; max-width: 620px; color: #dce5ed; font-size: 13px; font-weight: 650; }
+.catalog-search input { width: 100%; min-height: 44px; padding: 10px 14px; border: 1px solid #435365; border-radius: 10px; background: #101923; color: #f3f7fb; font-size: 14px; }
+.catalog-search input::placeholder { color: #8494a4; }
+.catalog-search input:focus-visible { border-color: #84c7ff; outline: 3px solid #84c7ff55; outline-offset: 2px; }
+.catalog-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.catalog-filters button { min-height: 36px; padding: 7px 12px; border: 1px solid #3a4857; border-radius: 999px; background: #121b25; color: #bbc7d2; cursor: pointer; }
+.catalog-filters button:hover { border-color: #8094a8; color: #fff; }
+.catalog-filters button[aria-pressed="true"] { border-color: #84c7ff; background: #18354b; color: #e4f4ff; }
+.catalog-count { margin: 0; color: #afbdcd; font-size: 12px; }
+.catalog-results { display: grid; gap: 30px; }
+.catalog-group { display: grid; gap: 14px; }
+.catalog-group > header { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.catalog-group h2 { margin: 0 0 5px; color: #f0f5f8; font-size: 20px; }
+.catalog-group p { max-width: 760px; margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.catalog-group > header > span { display: grid; min-width: 30px; height: 30px; place-items: center; border: 1px solid #3c4c5d; border-radius: 999px; color: #c8d5df; font-size: 12px; }
+.catalog-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 285px), 1fr)); gap: 12px; }
+.catalog-items .palette-node { position: relative; min-width: 0; min-height: 124px; padding: 16px; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: start; gap: 13px; border-color: #354657; border-radius: 12px; background: linear-gradient(145deg, #17212c, #121a23); text-align: left; transition: border-color .16s ease, background .16s ease, transform .16s ease; }
+.catalog-items .palette-node:hover { transform: translateY(-2px); border-color: #7390a8; background: #1b2937; }
+.catalog-items .palette-node:focus-visible { outline: 3px solid #84c7ff; outline-offset: 3px; }
+.catalog-items .palette-node[data-catalog-category="field"] .palette-icon { border-color: #39836f; background: #173a32; color: #8de0c4; }
+.catalog-items .palette-node[data-catalog-category="controllers"] .palette-icon { border-color: #407e99; background: #163546; color: #83d7ff; }
+.catalog-items .palette-node[data-catalog-category="operation"] .palette-icon { border-color: #8061a1; background: #302140; color: #d5b4f6; }
+.catalog-items .palette-icon { width: 44px; height: 44px; border-radius: 11px; font-size: 11px; }
+.palette-copy { display: grid; gap: 7px; min-width: 0; }
+.catalog-items .palette-copy strong { color: #f3f7fa; font-size: 15px; line-height: 1.3; }
+.catalog-items .palette-copy small { margin: 0; color: #b5c2ce; font-size: 12px; line-height: 1.45; }
+.palette-add { display: grid; justify-items: center; gap: 3px; color: #a9bdcd; }
+.palette-add b { display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid #526579; border-radius: 50%; font-size: 18px; font-weight: 500; line-height: 1; }
+.palette-add small { margin: 0; font-size: 10px; }
+.catalog-empty { margin: 0; padding: 28px; border: 1px dashed #536678; border-radius: 12px; color: #c7d2dc; text-align: center; }
+@media (max-width: 760px) { .catalog-group > header { align-items: flex-start; } .catalog-items { grid-template-columns: 1fr; } }
 .zone-editor { position: relative; margin-left: auto; z-index: 5; }
 .zone-editor summary { cursor: pointer; color: #a9c7ce; font-size: .82rem; padding: .45rem .7rem; border: 1px solid #34464d; border-radius: 7px; list-style-position: inside; }
 .zone-editor-body { position: absolute; right: 0; top: calc(100% + .4rem); width: min(390px, 82vw); max-height: 70vh; overflow: auto; padding: 1rem; border: 1px solid #34464d; border-radius: 10px; background: #151d21; box-shadow: 0 12px 30px #0008; }
+.field-runtime-settings { margin-left: 0; }
+.field-runtime-settings .zone-editor-body { display: grid; gap: .7rem; }
+.field-runtime-settings label { display: grid; gap: .3rem; color: #a9c7ce; font-size: .78rem; }
+.field-runtime-settings input { min-width: 0; width: 100%; }
 .zone-row { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin: .6rem 0; padding: .7rem; border: 1px solid #34464d; border-radius: 8px; }
 .zone-row legend { padding: 0 .35rem; color: #d8e7e9; font-size: .82rem; }
 .zone-row label { display: grid; gap: .25rem; color: #a9c7ce; font-size: .75rem; }

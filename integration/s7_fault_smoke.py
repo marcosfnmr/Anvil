@@ -73,7 +73,10 @@ def main() -> int:
             image.id,
             detach=True,
             name=f"anvil-s7-fault-smoke-{uuid.uuid4().hex[:10]}",
-            environment={"PLC_CONFIG": json.dumps(config)},
+            # This smoke exercises response faults, not the durable audit
+            # queue. Keep the read-only container independent of a Docker
+            # volume; production deployments mount the managed queue volume.
+            environment={"PLC_CONFIG": json.dumps(config), "ANVIL_PROTOCOL_AUDIT_PATH": ":memory:"},
             ports={"102/tcp": ("127.0.0.1", host_port)},
             user="65534:65534",
             read_only=True,
@@ -100,7 +103,8 @@ def main() -> int:
             image.id,
             detach=True,
             name=f"anvil-s7-fault-prob-{uuid.uuid4().hex[:10]}",
-            environment={"PLC_CONFIG": json.dumps(probabilistic_config)},
+            environment={"PLC_CONFIG": json.dumps(probabilistic_config),
+                         "ANVIL_PROTOCOL_AUDIT_PATH": ":memory:"},
             ports={"102/tcp": ("127.0.0.1", probability_port)},
             user="65534:65534",
             read_only=True,

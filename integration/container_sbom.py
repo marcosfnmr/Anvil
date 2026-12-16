@@ -187,7 +187,18 @@ def _image_inventory(
     return image_id, image_data, os_packages, python_packages, distro
 
 
-def generate(output_dir: Path) -> list[Path]:
+def _image_specs(image_tag: str | None) -> tuple[tuple[str, str, str, tuple[str, ...]], ...]:
+    if image_tag is None:
+        return IMAGES
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", image_tag):
+        raise ValueError("Image tag must match Docker's lowercase tag format")
+    return tuple(
+        (name, f"{image_ref.rsplit(':', 1)[0]}:{image_tag}", dockerfile, lockfiles)
+        for name, image_ref, dockerfile, lockfiles in IMAGES
+    )
+
+
+def generate(output_dir: Path, *, image_tag: str | None = None) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     revision = os.environ.get("GITHUB_SHA") or _run("git", "rev-parse", "HEAD").strip()
     status = _run("git", "status", "--porcelain", "--untracked-files=normal")
@@ -204,7 +215,7 @@ def generate(output_dir: Path) -> list[Path]:
         "images": [],
     }
 
-    for artifact_name, image_ref, dockerfile_name, lockfiles in IMAGES:
+    for artifact_name, image_ref, dockerfile_name, lockfiles in _image_specs(image_tag):
         dockerfile = ROOT / dockerfile_name
         base_image_ref = _base_image(dockerfile)
         image_id, image_data, os_packages, python_packages, distro = _image_inventory(
@@ -245,12 +256,145 @@ def generate(output_dir: Path) -> list[Path]:
     return generated
 
 
+def verify(output_dir: Path, *, image_tag: str | None = None) -> None:
+    """Verify the inventory bundle is complete and internally consistent."""
+    provenance_path = output_dir / "provenance.json"
+    try:
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read provenance manifest: {exc}") from exc
+    if not isinstance(provenance, dict) or provenance.get("schema") != "https://anvil.invalid/provenance/v1":
+        raise ValueError("Unsupported provenance schema")
+    source = provenance.get("source")
+    if not isinstance(source, dict) or not re.fullmatch(r"[0-9a-f]{40,64}", str(source.get("revision", ""))):
+        raise ValueError("Provenance source revision must be a full Git commit ID")
+    entries = provenance.get("images")
+    expected = {
+        name: (image_ref, dockerfile, lockfiles)
+        for name, image_ref, dockerfile, lockfiles in _image_specs(image_tag)
+    }
+    if (not isinstance(entries, list) or len(entries) != len(expected)
+            or not all(isinstance(entry, dict) for entry in entries)):
+        raise ValueError("Provenance must contain exactly one entry for every Anvil image")
+    names = [Path(str(entry.get("sbom", ""))).name.removesuffix(".spdx.json") for entry in entries]
+    if set(names) != set(expected) or len(set(names)) != len(expected):
+        raise ValueError("Provenance has missing, duplicate, or unexpected SBOM entries")
+
+    expected_files = {"provenance.json"}
+    for entry in entries:
+        artifact_name = Path(entry["sbom"]).name.removesuffix(".spdx.json")
+        if artifact_name not in expected:
+            raise ValueError(f"Unexpected SBOM path for {artifact_name}")
+        image_ref, dockerfile_name, lockfiles = expected[artifact_name]
+        if entry.get("name") != image_ref:
+            raise ValueError(f"Unexpected image reference for {artifact_name}")
+        image_id = entry.get("image_id")
+        if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise ValueError(f"Invalid immutable image ID for {artifact_name}")
+        if not isinstance(entry.get("platform"), str) or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", entry["platform"]):
+            raise ValueError(f"Invalid image platform for {artifact_name}")
+        base_image = entry.get("base_image")
+        if not isinstance(base_image, str) or not re.search(r"@sha256:[0-9a-f]{64}$", base_image):
+            raise ValueError(f"Base image is not pinned by digest for {artifact_name}")
+        if base_image != _base_image(ROOT / dockerfile_name):
+            raise ValueError(f"Base image does not match {dockerfile_name}")
+
+        sbom_name = f"{artifact_name}.spdx.json"
+        if entry.get("sbom") != sbom_name:
+            raise ValueError(f"Unexpected SBOM path for {artifact_name}")
+        expected_files.add(sbom_name)
+        sbom_path = output_dir / sbom_name
+        try:
+            sbom_bytes = sbom_path.read_bytes()
+            sbom = json.loads(sbom_bytes)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cannot read SBOM {sbom_name}: {exc}") from exc
+        digest = hashlib.sha256(sbom_bytes).hexdigest()
+        if entry.get("sbom_sha256") != digest:
+            raise ValueError(f"SBOM hash mismatch for {artifact_name}")
+        if not isinstance(sbom, dict):
+            raise ValueError(f"Invalid SPDX document for {artifact_name}")
+        packages = sbom.get("packages")
+        if (sbom.get("spdxVersion") != "SPDX-2.3" or not isinstance(packages, list)
+                or not all(isinstance(package, dict) for package in packages)):
+            raise ValueError(f"Invalid SPDX 2.3 document for {artifact_name}")
+        package_ids = [package.get("SPDXID") for package in packages]
+        if (not all(isinstance(package_id, str) for package_id in package_ids)
+                or len(set(package_ids)) != len(packages)):
+            raise ValueError(f"Missing or duplicate SPDX package IDs for {artifact_name}")
+        described = sbom.get("documentDescribes")
+        if not isinstance(described, list) or len(described) != 1 or not isinstance(described[0], str):
+            raise ValueError(f"Invalid SPDX root reference for {artifact_name}")
+        root_packages = [package for package in packages if package.get("SPDXID") in described]
+        if (len(root_packages) != 1 or root_packages[0].get("name") != image_ref
+                or root_packages[0].get("versionInfo") != image_id):
+            raise ValueError(f"SPDX root package does not match image {artifact_name}")
+        base_packages = [package for package in packages
+                         if package.get("name") == base_image.split("@", 1)[0]
+                         and package.get("versionInfo") == base_image.split("@", 1)[1]]
+        if len(base_packages) != 1:
+            raise ValueError(f"SPDX does not describe pinned base image for {artifact_name}")
+        relationships = sbom.get("relationships")
+        if not isinstance(relationships, list) or not all(isinstance(item, dict) for item in relationships):
+            raise ValueError(f"Invalid SPDX relationships for {artifact_name}")
+        references = {
+            item.get("relatedSpdxElement")
+            for item in relationships
+            if item.get("spdxElementId") == root_packages[0]["SPDXID"]
+            and item.get("relationshipType") == "DEPENDS_ON"
+        }
+        if references != set(package_ids) - {root_packages[0]["SPDXID"]}:
+            raise ValueError(f"SPDX dependency relationships are incomplete for {artifact_name}")
+
+        input_hashes = entry.get("input_sha256")
+        required_inputs = (dockerfile_name, *lockfiles)
+        if not isinstance(input_hashes, dict) or set(input_hashes) != set(required_inputs):
+            raise ValueError(f"Incomplete source hash list for {artifact_name}")
+        for relative in required_inputs:
+            actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
+            if input_hashes[relative] != actual:
+                raise ValueError(f"Source hash mismatch for {relative}")
+
+        counts = entry.get("inventory_counts")
+        if (not isinstance(counts, dict) or set(counts) != {"debian_packages", "python_packages"}
+                or not all(isinstance(count, int) and not isinstance(count, bool) and count >= 0
+                           for count in counts.values())):
+            raise ValueError(f"Missing inventory counts for {artifact_name}")
+        actual_counts = {
+            "debian_packages": sum(
+                any(isinstance(ref, dict) and isinstance(ref.get("referenceLocator"), str)
+                    and ref["referenceLocator"].startswith("pkg:deb/")
+                    for ref in package.get("externalRefs", []))
+                for package in packages
+            ),
+            "python_packages": sum(
+                any(isinstance(ref, dict) and isinstance(ref.get("referenceLocator"), str)
+                    and ref["referenceLocator"].startswith("pkg:pypi/")
+                    for ref in package.get("externalRefs", []))
+                for package in packages
+            ),
+        }
+        if counts != actual_counts:
+            raise ValueError(f"Inventory counts do not match SPDX packages for {artifact_name}")
+
+    actual_files = {path.name for path in output_dir.iterdir() if path.is_file()}
+    if actual_files != expected_files:
+        raise ValueError("Supply-chain output directory contains missing or unexpected files")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--verify", action="store_true", help="verify previously generated SBOM and provenance files")
+    parser.add_argument("--image-tag", help="use this local image tag instead of the CI default tag")
     args = parser.parse_args()
     try:
-        paths = generate(args.output_dir)
+        if args.verify:
+            verify(args.output_dir, image_tag=args.image_tag)
+            paths = [args.output_dir / "provenance.json"]
+        else:
+            paths = generate(args.output_dir, image_tag=args.image_tag)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         print(f"container SBOM generation failed: {exc}", file=sys.stderr)
         return 1

@@ -86,9 +86,17 @@ python3 -m venv .venv-docs
 docker compose -p anvil-docs -f docker-compose.docs.yml up -d
 ```
 
+Para validar el sitio sin sustituir lo que sirve `localhost:8009`, usa otra
+carpeta de salida:
+
+```bash
+.venv-docs/bin/python tools/build_docs.py --site-dir /tmp/anvil-docs-site
+```
+
 El build estricto comprueba la navegación y anclas; el helper valida y copia a
 `site/` los archivos de código/ejemplos enlazados fuera de `docs/`, para que la
-matriz de trazabilidad y las demos sigan siendo navegables en el preview local.
+matriz de trazabilidad y las demos sigan siendo navegables. Con `--site-dir`,
+esas referencias se copian al directorio elegido y `site/` queda intacto.
 El build debe terminar sin errores de MkDocs y sin warnings de navegación,
 enlaces locales o anclas. Las advertencias informativas que emita una dependencia
 de terceros (por ejemplo, el aviso de compatibilidad de Material para MkDocs

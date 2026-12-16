@@ -12,7 +12,7 @@ class FieldRuntime(Device):
     image = os.environ.get("ANVIL_FIELD_IMAGE", "anvil/field:dev")
     healthcheck = {
         "test": ["CMD", "python", "-c",
-                 "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8765/capabilities',timeout=3)); assert d.get('contract')=='anvil-field-runtime' and d.get('contract_version')==1"],
+                 "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8765/capabilities',timeout=3)); assert d.get('contract')=='anvil-field-runtime' and d.get('contract_version')==2"],
         "interval": 5_000_000_000,
         "timeout": 4_000_000_000,
         "start_period": 5_000_000_000,

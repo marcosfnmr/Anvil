@@ -23,6 +23,7 @@ registerComponentType("analog_sensor", {
   fields: [
     { path: "name", label: "Nombre", type: "text", full: true },
     { path: "db", label: "DB", type: "number", min: 1 },
+    { path: "byte_offset", label: "Byte DB · vacío = automático", type: "number", min: 0, step: 2, help: "REAL IEEE-754 big-endian; el byte debe ser par." },
     { path: "unit", label: "Unidad", type: "text" },
     { path: "min_value", label: "Mínimo", type: "number", step: "any" },
     { path: "max_value", label: "Máximo", type: "number", step: "any" },

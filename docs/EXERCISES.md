@@ -12,6 +12,26 @@ eventos y qué resultado se observa. La cronología puede pausarse y reanudarse;
 los eventos y resultados relevantes quedan asociados al escenario para su
 revisión en auditoría/evidencias.
 
+## Cobertura de incidentes del SRS (RF-38)
+
+Los incidentes se limitan a operaciones explícitas dentro del escenario y se
+registran en su auditoría. El nombre del incidente describe el efecto ensayado;
+no implica que Anvil reproduzca un exploit o un equipo físico.
+
+| Categoría del SRS | Mecanismo disponible | Alcance y límite |
+|---|---|---|
+| Ataque de protocolo | `protocol_write` envía una escritura S7 o Modbus TCP desde una estación participante; `modbus_interception` cambia puntos exactos en una ruta Modbus TCP declarada. | Solo puntos de salida mapeados y funciones documentadas. `protocol_write` es un cliente nativo autorizado por el escenario, no una interceptación. |
+| Manipulación de valores | Reglas Modbus alteran respuestas de lectura y solicitudes de escritura en coils/registros seleccionados. | Solo MBAP/Modbus TCP en una ruta explícita. No altera S7, Modbus RTU, tráfico arbitrario ni valores fuera de las funciones soportadas. |
+| Denegación de servicio | `network_route` interrumpe/restaura una ruta; una interrupción acepta `duration_seconds` opcional para restauración automática. `node_lifecycle` detiene/inicia/reinicia un runtime. | Indisponibilidad controlada de un servicio o nodo. No genera flooding ni agota recursos del host. |
+| Man-in-the-middle | La intercepción Modbus permite cambiar datos en tránsito dentro de su ruta inspeccionada. | Es una forma acotada y protocolaria para Modbus TCP; no es MITM transparente/general, no intercepta S7 ni tráfico sin ruta declarada. |
+
+Por tanto, RF-38 está **parcial**: Anvil combina ataques de protocolo,
+manipulación de valores e indisponibilidad ensayables, pero no implementa todos
+los incidentes ni la captura/manipulación universal sugerida por el SRS. La
+prueba Docker `integration/exercise_smoke.py` verifica una ruta Modbus con
+reescritura activa y reinicio/restauración del gateway; los flujos disponibles
+y sus controles están detallados abajo.
+
 Anvil permite guardar una definición de ejercicio por escenario, desplegar el
 escenario y ejecutar una cronología con objetivos verificables. El motor procesa
 eventos vencidos cada 250 ms en el proceso del backend. Un reinicio del backend
@@ -69,9 +89,29 @@ parada o el borrado del escenario no se consideran una pausa.
 }
 ```
 
-También se pueden evaluar variables físicas de campo mediante `kind: "field_value"`
-con `object_id`, `property`, `operator` y `value`; admite nivel/volumen/presión de
-tanque, estado/caudal de actuadores, apertura proporcional y medición analógica.
+También se pueden evaluar variables físicas del runtime de campo mediante
+`kind: "field_value"` con `object_id`, `property`, `operator` y `value`. Las
+propiedades disponibles dependen del tipo de objeto y corresponden a su snapshot
+actual: tanque (`value`, `volume_liters`, `pressure_kpa`, `inflow_lpm`,
+`outflow_lpm`, `temperature_c`, `overflow_liters`, `overflow_lpm`); sensor
+analógico (`value`, `fault`); entrada digital/alarma (`state`, `fault`); válvula,
+bomba o motor (`state`, `flow`, `pressure_kpa`, `pressure_in_kpa`,
+`pressure_drop_kpa`, `fault`); calentador (`state`, `heat_kw`, `fault`); válvula
+proporcional (`command`, `opening_pct` y magnitudes de caudal/presión); variador
+(`command`, `speed_pct` y magnitudes de caudal/presión); tubería (`flow`,
+`process_in`, `process_out`, `pressure_kpa`, `pressure_in_kpa`,
+`pressure_drop_kpa`); distribuidor (`process_in`, `process_out_a`,
+`process_out_b`, `pressure_kpa`); colector (`process_in_a`, `process_in_b`,
+`flow`, `pressure_kpa`); reactor (`process_in`, `process_out`,
+`concentration_mg_l`). En objetivos de valor y secuencia, `state` y `fault` son
+booleanos; las demás propiedades son numéricas. La API rechaza una propiedad que
+no corresponda al tipo de objeto.
+
+Estas magnitudes describen el modelo simulado de Anvil: por ejemplo,
+`pressure_drop_kpa` es la pérdida calculada entre extremos, `temperature_c` la
+temperatura del modelo térmico y `concentration_mg_l` la concentración calculada
+del reactor. No son lecturas de un PLC físico salvo que un escenario implemente
+por separado una adquisición real que las alimente.
 `field_value` y `point_value` (S7/Modbus) admiten `duration_seconds` (0–86 400,
 predeterminado 0), que exige que la condición se mantenga verdadera durante ese
 tiempo. El scheduler registra el comienzo y reinicia el conteo si una muestra deja
@@ -99,8 +139,9 @@ temporizador vuelve a empezar:
 }
 ```
 
-Para analizar la evolución de una variable física, `field_trend` compara el
-primer y el último valor numérico válido dentro de una ventana de 2–300 segundos.
+Para analizar la evolución de una variable numérica, `field_trend` usa las
+propiedades numéricas aplicables a cada objeto y compara el primer y el último
+valor válido dentro de una ventana de 2–300 segundos.
 Configura `object_id`, `property`, `direction` (`rising`, `falling` o `stable`),
 `window_seconds` y `minimum_delta`. Por ejemplo, `rising` con `minimum_delta: 10`
 requiere que la variable termine al menos 10 unidades por encima del primer
@@ -151,6 +192,16 @@ campo; no es una condición evaluada dentro del programa de un PLC.
 }
 ```
 
+Las propiedades físicas disponibles dependen del tipo de objeto. En depósitos
+se pueden evaluar nivel, volumen, presión, caudales de entrada/salida,
+temperatura y rebose acumulado/instantáneo. Los reactores exponen caudal de
+entrada/salida y concentración; tuberías, caudal, presión de entrada/salida y
+pérdida de presión; distribuidores y colectores, el caudal de cada rama. Los
+actuadores exponen sus estados, consignas y valores físicos aplicables. El
+backend rechaza combinaciones objeto/propiedad que no estén disponibles. Las
+tendencias requieren una propiedad numérica; valores y secuencias también
+admiten BOOL cuando el objeto expone ese estado.
+
 En puntos S7 que exponen diagnóstico de `remote_input`, el motor solo acredita
 lecturas con `communication.quality: "good"`. Lecturas `waiting`, `stale` o con
 calidad desconocida no satisfacen el objetivo y reinician su duración continua,
@@ -162,13 +213,58 @@ Los objetivos admiten `weight` (1–100, por defecto 1). La definición puede us
 `score`. En modo `score`, `passing_score` fija el umbral ponderado entre 0 y 100;
 el resultado expone `score` y `passed` y queda persistido con el run. Los modos
 `all` y `any` también devuelven la puntuación para mostrar cuánto se cumplió.
+Mientras quedan eventos de cronología, el motor actualiza cada segundo una
+puntuación provisional y el estado de cada objetivo (`met`, `pending` o
+`not_met`). Un objetivo de ausencia sigue pendiente hasta que termina la
+cronología; la puntuación no fija `passed` ni termina el ejercicio. Al acabar,
+se calcula y persiste el resultado final. La cadencia es nominal, no una
+garantía de tiempo real.
+
+Los objetivos `point_value`, `field_value`, `field_trend` y `field_sequence` también admiten `expectation: "not_met"`
+para expresar un umbral que debe evitarse. Si se configura `fail_fast: true`, el
+scheduler finaliza el run como fallido al primer muestreo que satisface la
+condición prohibida; asigna score 0 y marca los demás objetivos
+`not_evaluated`. Sin `fail_fast`, el ejercicio continúa hasta el final y el
+objetivo solo se cumple si el umbral no se observó durante el ejercicio; la
+observación prohibida queda guardada aunque el valor vuelva después a un nivel
+permitido. El seguimiento continúa mientras el run espera a que se completen
+objetivos con duración.
+Para objetivos de valor con duración, la parada anticipada no espera a que venza la
+duración: protege ante la condición observada en ese muestreo. Una tendencia solo
+puede disparar el corte cuando hay cobertura válida de toda su ventana; una
+secuencia solo lo hace al completar todos sus pasos. El intervalo de
+250 ms es nominal, no un límite garantizado de detección.
 
 Los eventos deben estar ordenados por `at_seconds` (0–86.400) y su máximo es 64.
 `write_point` acepta únicamente salidas S7 BOOL/REAL configuradas como escribibles,
 coils Modbus o holding registers. Se aplican el mapa de E/S, rangos, configuración
 del protocolo y firewall existente. `node_lifecycle` admite `start`, `stop` y
 `restart` sobre un nodo del mismo escenario. Cada evento ejecutado y cada escritura
-quedan en auditoría. `field_control` programa perturbaciones del runtime de proceso:
+quedan en auditoría. `field_control` programa fallas, overrides, demanda y fugas
+del runtime de proceso.
+
+### Simular una pérdida de disponibilidad
+
+Los eventos `network_route` con acción `interrupt`/`restore` detienen y vuelven a
+iniciar el gateway de una ruta TCP declarada; `node_lifecycle` puede detener y
+volver a arrancar un dispositivo. Una acción `interrupt` puede incluir
+`duration_seconds` entre 1 y 86.400: el scheduler restaura la ruta al vencer el
+reloj activo del ejercicio, no consume duración durante una pausa y también
+restaura los cortes temporizados al cancelar o fallar el ejercicio. No se combina
+con un evento `restore` explícito para la misma ruta. Sirven para ensayar una denegación de servicio
+acotada al servicio o nodo seleccionado, observar la pérdida de comunicación y
+verificar su recuperación con un `audit_sequence` de
+`scenario.network_route_interrupted` y `scenario.network_route_restored`.
+`integration/exercise_smoke.py` comprueba en Docker que una ruta S7 cambia a
+`unreachable` durante el corte y vuelve a `reachable` después de restaurarla;
+`integration/modbus_interception_duration_smoke.py` verifica con Docker que un
+corte temporizado de ruta Modbus queda inaccesible y se vuelve a `reachable` al
+expirar.
+
+Esto modela indisponibilidad mediante el ciclo de vida del contenedor o del
+gateway. No genera flooding, agota CPU/memoria ni imita una vulnerabilidad o
+exploit; el corte se acota con una restauración programada en la cronología o
+con su duración automática.
 
 ### Escribir mediante el protocolo desde una estación participante
 
@@ -452,8 +548,12 @@ se ejecuta código arbitrario ni se crean paquetes de red. El evento API
 y FC06/FC16 de peticiones de escritura en una ruta TCP interzona hacia un servidor
 Modbus TCP. En FC06/FC16 el servidor almacena el valor sustituido; FC16 puede
 cambiar direcciones seleccionadas de una petición múltiple y conserva los demás
-registros. Una acción `set` requiere un `clear` posterior; cancelar o
-terminar el run también intenta retirar las reglas activas. Los puntos, Unit ID,
+registros. Una acción `set` requiere un `clear` posterior, salvo que incluya
+`duration_seconds` (1–86.400), que retira las reglas automáticamente al vencer
+el reloj activo del ejercicio; las pausas no consumen esa duración y la
+expiración sobrevive a reinicios del gateway. No se admite un `clear` explícito
+para una activación temporizada. Cancelar o terminar el run también intenta
+retirar las reglas activas. Los puntos, Unit ID,
 funciones y rangos se validan contra el escenario, y activación/limpieza se
 registran en auditoría durable. Cada mensaje modificado genera evidencia en
 una cola SQLite acotada dentro del volumen del gateway; el colector la agrega a
@@ -475,8 +575,26 @@ siguen pendientes. La API existente aplica autenticación,
 permisos de escenario y restricción de creación/inicio a los roles autorizados;
 esto no ofrece una vista multiusuario en tiempo real.
 
-La intercepción se limita a FC03/FC04 de lectura y FC06/FC16 de escritura de holding
-register Modbus TCP por una ruta explícita; el inicio y fin de la ventana se
-declaran con eventos `set` y `clear` en la cronología. Consulta
+`integration/modbus_interception_duration_smoke.py` ejecuta una ruta Modbus
+interzona con la API y el scheduler reales; prueba una sustitución temporizada,
+su recuperación tras reiniciar el gateway y un corte temporal de ruta con
+restauración automática. Requiere Docker, una imagen gateway
+con el código actual de `plc/`, una imagen participante con PyModbus y una imagen
+Modbus. Por ejemplo, tras construir el gateway con
+`docker build -f plc/Dockerfile -t anvil/plc-s7:duration-smoke ./plc`, se puede
+ejecutar con:
+
+```sh
+ANVIL_PLC_IMAGE=anvil/plc-s7:duration-smoke \
+ANVIL_PARTICIPANT_IMAGE=anvil/scada:dev \
+ANVIL_MODBUS_IMAGE=anvil/modbus-tcp:dev \
+PYTHONPATH=backend .venv/bin/python integration/modbus_interception_duration_smoke.py
+```
+
+Las imágenes de estación y Modbus indicadas deben existir localmente y ser
+compatibles con el contrato de la estación participante y el servidor del
+escenario. El smoke crea y elimina su escenario temporal.
+
+La intercepción cubre las funciones y fases enumeradas en
 [intercepción protocolaria](PROTOCOL_INTERCEPTION_DESIGN.md)
-para el estado, formato API y criterios pendientes.
+para los detalles, el formato API y los criterios pendientes.

@@ -39,6 +39,45 @@ def modbus_client(target: dict[str, Any], timeout: float) -> Any:
     return ModbusTcpClient(target["host"], port=int(target["port"]), timeout=timeout)
 
 
+def field_quality_snapshot(target: dict[str, Any]) -> dict[str, Any]:
+    path = target.get("field_quality_path")
+    if not path:
+        return {}
+    try:
+        with open(path) as source:
+            payload = json.load(source)
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def annotate_field_quality(
+    point: dict[str, Any], target: dict[str, Any], links: dict[str, Any], sampled_at: float,
+) -> dict[str, Any]:
+    """Attach bridge freshness and field-process status without altering the wire value."""
+    address = point.get("address")
+    if address not in target.get("field_quality_addresses", []):
+        return point
+    metadata = links.get(address)
+    if not isinstance(metadata, dict):
+        return {**point, "quality": "waiting", "communication_quality": "waiting",
+                "process_quality": "unknown"}
+    last_success = metadata.get("last_success")
+    age_ms = ((sampled_at - last_success) * 1000
+              if type(last_success) in (int, float) and math.isfinite(last_success) else None)
+    timeout_ms = metadata.get("stale_timeout_ms", 2000)
+    communication_quality = (
+        "waiting" if age_ms is None else
+        "stale" if type(timeout_ms) in (int, float) and age_ms > timeout_ms else "good"
+    )
+    process_quality = metadata.get("process_quality", "unknown")
+    if process_quality not in {"good", "fault"}:
+        process_quality = "unknown"
+    quality = communication_quality if communication_quality != "good" else process_quality
+    return {**point, "quality": quality, "communication_quality": communication_quality,
+            "process_quality": process_quality, "field_quality_age_ms": round(age_ms) if age_ms is not None else None}
+
+
 class Collector:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
@@ -170,7 +209,10 @@ class Collector:
                         raise ValueError(f"unsupported S7 address {address}")
                     if type(value) is float and not math.isfinite(value):
                         raise ValueError(f"non-finite S7 value for {address}")
-                    result.append({"node_id": target["node_id"], **tag, "value": value, "quality": "good"})
+                    result.append(annotate_field_quality(
+                        {"node_id": target["node_id"], **tag, "value": value, "quality": "good"},
+                        target, field_quality_snapshot(target), time.time(),
+                    ))
                 return result
             finally:
                 if client.get_connected():
@@ -199,7 +241,10 @@ class Collector:
                     value = response.bits[0]
                 else:
                     value = response.registers[0]
-                result.append({"node_id": target["node_id"], **tag, "value": value, "quality": "good"})
+                result.append(annotate_field_quality(
+                    {"node_id": target["node_id"], **tag, "value": value, "quality": "good"},
+                    target, field_quality_snapshot(target), time.time(),
+                ))
         finally:
             client.close()
         return result

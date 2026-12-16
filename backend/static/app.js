@@ -1,27 +1,28 @@
 import { nextAvailableIp } from "./editor-utils.js?v=field-live-3";
-import { scenarioApi } from "./api.js?v=rf26-service-inventory-1";
-import { ScenarioCanvas } from "./canvas.js?v=canvas-links-live-20261013";
+import { scenarioApi } from "./api.js?v=rf31-device-profile-csv-1";
+import { ScenarioCanvas } from "./canvas.js?v=runtime-metrics-timestamp-20261023";
 import { ScenarioEventStream } from "./events.js?v=field-live-3";
-import { Inspector } from "./inspector.js?v=rf26-service-inventory-1";
+import { Inspector } from "./inspector.js?v=s7-explicit-addresses-1";
 import { ScenarioLogStream } from "./logs.js?v=field-live-3";
 import { configureNodeCatalog, listNodeTypes } from "./nodes/registry.js?v=field-live-3";
-import { RuntimePanel } from "./runtime.js?v=rf38-fc23-write-20261013";
-import { initWorkspace, showWorkspace } from "./workspace.js?v=ui-polish-20261009-v2";
-import { FieldEditor } from "./field-editor.js?v=nearest-field-arrows-20261009";
+import { RuntimePanel } from "./runtime.js?v=telemetry-screen-fix-20261013";
+import { initWorkspace, showWorkspace } from "./workspace.js?v=hmi-operator-panel-20261013";
+import { FieldEditor } from "./field-editor.js?v=rf20-heater-field-ports-20261016";
 import { buildHmiSynoptic } from "./hmi-synoptic.js?v=hmi-map-compact-ux-20261010";
-import { clearHmiInputEdited, markHmiInputEdited, updateHmiLiveView, updateHmiSynoptic } from "./hmi-live-view.js?v=hmi-map-compact-ux-20261010";
+import { clearHmiInputEdited, markHmiInputEdited, setHmiFreshness, updateHmiLiveView, updateHmiSynoptic } from "./hmi-live-view.js?v=hmi-operator-panel-20261016";
 import { ParticipantTerminal } from "./participant-terminal.js?v=participant-terminal-1";
 import { scadaTrend } from "./scada-trend.mjs?v=scada-quality-gaps-1";
+import { DeploymentElapsedClock, formatElapsedMilliseconds } from "./deployment-timer.mjs?v=deployment-elapsed-rnf04-20261019";
 
-import "./nodes/plc-s7.js?v=canvas-node-cards-20261013";
-import "./nodes/modbus-tcp.js?v=canvas-node-cards-20261013";
-import "./nodes/virtual.js?v=canvas-node-cards-20261013";
-import "./components/valve.js?v=field-live-3";
-import "./components/analog_sensor.js?v=field-seed-1";
-import "./components/remote_input.js?v=field-live-3";
+import "./nodes/plc-s7.js?v=clear-states-catalog-20261013";
+import "./nodes/modbus-tcp.js?v=clear-states-catalog-20261013";
+import "./nodes/virtual.js?v=clear-states-catalog-20261013";
+import "./components/valve.js?v=s7-explicit-addresses-1";
+import "./components/analog_sensor.js?v=s7-explicit-addresses-1";
+import "./components/remote_input.js?v=s7-explicit-addresses-1";
 import "./components/modbus.js?v=field-live-3";
-import "./components/discrete.js?v=field-live-3";
-import "./components/pump.js?v=field-live-3";
+import "./components/discrete.js?v=s7-explicit-addresses-1";
+import "./components/pump.js?v=s7-explicit-addresses-1";
 import "./components/io_channel.js?v=s7-addresses-1";
 
 
@@ -31,12 +32,19 @@ document.addEventListener("input", (event) => {
 });
 document.addEventListener("change", (event) => {
   if (event.target.matches("input[data-hmi-value], input[data-scada-value]")) markHmiInputEdited(event.target);
+  if (event.target.matches('input[data-hmi-value][data-data-type="BOOL"]') && event.target.closest(".hmi-point")) {
+    const action = event.target.checked ? "Desactivar" : "Activar";
+    event.target.setAttribute("aria-label", `${action} ${event.target.closest(".hmi-point")?.querySelector(".hmi-point-main strong")?.textContent || "salida"}`);
+    const actionLabel = event.target.closest(".hmi-command")?.querySelector("span:not(.sr-only)");
+    if (actionLabel) actionLabel.textContent = action;
+  }
 });
 
 const elements = {
   name: document.getElementById("scenario-name"),
   subnet: document.getElementById("scenario-subnet"),
   status: document.getElementById("scenario-status"),
+  deploymentElapsed: document.querySelector("[data-deployment-elapsed]"),
   list: document.getElementById("scenario-list"),
   palette: document.getElementById("node-palette"),
   apiIndicator: document.getElementById("api-indicator"),
@@ -62,6 +70,10 @@ const elements = {
   feedback: document.getElementById("editor-feedback"),
   zoneList: document.getElementById("zone-list"),
   addZone: document.getElementById("add-zone-button"),
+  fieldCycleMs: document.getElementById("field-cycle-ms"),
+  fieldSyncTimeoutMs: document.getElementById("field-sync-timeout-ms"),
+  fieldBridgeTimeoutMs: document.getElementById("field-bridge-timeout-ms"),
+  fieldRuntimeZone: document.getElementById("field-runtime-zone"),
 };
 
 const participantTerminal = new ParticipantTerminal(document.getElementById("participant-terminal-dialog"));
@@ -80,6 +92,7 @@ const state = {
   egressRules: [],
   networkRouteEndpoints: [],
   zones: [],
+  fieldRuntime: { cycle_ms: 100, bridge_timeout_ms: 2000, synchronization_timeout_ms: 50, zone_id: null },
   hmiBusy: false,
   hmiConsoleBusy: false,
   hmiConsoleGeneration: 0,
@@ -87,6 +100,24 @@ const state = {
 };
 
 let toastTimer;
+const deploymentElapsedClock = new DeploymentElapsedClock((milliseconds) => {
+  const formatted = formatElapsedMilliseconds(milliseconds);
+  elements.deploymentElapsed.textContent = `· ${formatted}`;
+  elements.deploymentElapsed.title = `Tiempo transcurrido esperando el despliegue: ${formatted}`;
+});
+
+function stopDeploymentElapsed(clear = true) {
+  deploymentElapsedClock.stop();
+  if (clear && elements.deploymentElapsed) {
+    elements.deploymentElapsed.textContent = "";
+    elements.deploymentElapsed.removeAttribute("title");
+  }
+}
+
+function startDeploymentElapsed() {
+  stopDeploymentElapsed();
+  deploymentElapsedClock.start();
+}
 
 function showToast(message, type = "success") {
   clearTimeout(toastTimer);
@@ -111,6 +142,9 @@ function setBusy(isBusy) {
   elements.exportButton.disabled = isBusy || !state.scenarioId;
   elements.exportDeploymentButton.disabled = isBusy || !state.scenarioId;
   elements.cloneButton.disabled = isBusy || !state.scenarioId;
+  if (elements.fieldCycleMs) elements.fieldCycleMs.disabled = isBusy || state.status !== "stopped";
+  if (elements.fieldSyncTimeoutMs) elements.fieldSyncTimeoutMs.disabled = isBusy || state.status !== "stopped";
+  if (elements.fieldBridgeTimeoutMs) elements.fieldBridgeTimeoutMs.disabled = isBusy || state.status !== "stopped";
   if (elements.migrateFieldCopyButton) {
     const available = hasLegacyFieldComponents() && canEditScenario();
     elements.migrateFieldCopyButton.disabled = isBusy || !available;
@@ -154,13 +188,22 @@ function syncHmiConsole() {
   const navigation = document.querySelector("[data-hmi-navigation]");
   if (!select || !navigation) return;
   const hmis = canvas.getDevices().filter((device) => device.device_type === "hmi");
-  const previous = state.hmiConsoleNodeId || select.value;
+  const previous = select.value;
+  const preferred = state.hmiConsoleNodeId || previous;
   select.replaceChildren(new Option("Selecciona una HMI…", ""), ...hmis.map((device) => new Option(device.name, device.node_id)));
-  state.hmiConsoleNodeId = hmis.some((device) => device.node_id === previous) ? previous : hmis[0]?.node_id || "";
+  state.hmiConsoleNodeId = hmis.some((device) => device.node_id === preferred) ? preferred : hmis[0]?.node_id || "";
   select.value = state.hmiConsoleNodeId;
   navigation.hidden = hmis.length === 0;
   const status = document.querySelector("[data-hmi-console-status]");
   const output = document.querySelector("[data-hmi-console-values]");
+  if (!hmis.length || previous !== state.hmiConsoleNodeId) {
+    state.hmiConsoleGeneration += 1;
+    state.hmiConsoleBusy = false;
+    output?.replaceChildren();
+    output?.removeAttribute("data-stale");
+    const readTime = document.querySelector("[data-hmi-read-time]");
+    if (readTime) readTime.textContent = "Sin lecturas";
+  }
   if (!hmis.length) {
     status.textContent = "Añade una HMI al escenario y configura los dispositivos que debe adquirir.";
   } else if (!state.scenarioId) {
@@ -179,7 +222,8 @@ async function refreshHmiConsole() {
   }
   if (state.hmiConsoleBusy || state.hmiBusy) return;
   if (!state.scenarioId || state.dirty || !["running", "partial"].includes(state.status)) {
-    status.textContent = state.dirty ? "Guarda los cambios antes de operar la HMI." : "Despliega el escenario para leer o escribir señales.";
+    setHmiFreshness(output, false, state.dirty ? "Escenario modificado · guarda y despliega para actualizar. Los mandos están bloqueados." : "Escenario detenido · despliega para actualizar. Los mandos están bloqueados.");
+    if (!output.querySelector(":scope > .hmi-live-grid")) status.textContent = state.dirty ? "Guarda los cambios antes de operar la HMI." : "Despliega el escenario para leer o escribir señales.";
     return;
   }
   const scenarioId = state.scenarioId;
@@ -189,8 +233,12 @@ async function refreshHmiConsole() {
   try {
     const hmiSnapshot = await inspector.onReadHmi(nodeId, output);
     if (generation !== state.hmiConsoleGeneration || scenarioId !== state.scenarioId) return;
+    if (state.dirty || !["running", "partial"].includes(state.status)) {
+      setHmiFreshness(output, false, state.dirty ? "Escenario modificado · guarda y despliega para actualizar. Los mandos están bloqueados." : "Escenario detenido · despliega para actualizar. Los mandos están bloqueados.");
+      return;
+    }
     if (!hmiSnapshot) {
-      status.textContent = "Falló la lectura HMI; no se presentan valores nuevos.";
+      setHmiFreshness(output, false, "Falló la lectura · datos desactualizados y mandos bloqueados.");
       return;
     }
     const fields = canvas.getFieldObjects();
@@ -206,7 +254,10 @@ async function refreshHmiConsole() {
     } else {
       output.querySelector(":scope > .hmi-synoptic")?.remove();
     }
-    status.textContent = "Lectura HMI · actualización automática cada 2 segundos";
+    setHmiFreshness(output, true);
+    status.textContent = "En vivo · actualización automática cada 2 segundos";
+  } catch (error) {
+    setHmiFreshness(output, false, `Falló la lectura · ${error.message}`);
   } finally {
     if (generation === state.hmiConsoleGeneration) state.hmiConsoleBusy = false;
   }
@@ -277,12 +328,16 @@ function setLiveMessage(output, message, className = "hmi-refresh-error") {
 function updateStatus(status, containers = []) {
   state.status = status;
   elements.status.className = `status-pill status-${status}`;
-  elements.status.querySelector("span:last-child").textContent = statusLabel(status);
+  elements.status.querySelector(".status-label").textContent = statusLabel(status);
+  if (status !== "deploying") stopDeploymentElapsed();
   canvas.syncRuntimeStatus(containers);
   inspector.setRuntimeStatus(status, containers);
   runtimePanel.setRunning(["running", "partial", "error"].includes(status), status === "paused");
   setBusy(state.busy);
   if (fieldUI.selected) fieldUI.render();
+  if (!["running", "partial"].includes(status)) {
+    setHmiFreshness(document.querySelector("[data-hmi-console-values]"), false, "Escenario detenido · despliega para actualizar. Los mandos están bloqueados.");
+  }
 }
 
 function setEventConnection(label, mode = "") {
@@ -318,6 +373,7 @@ function clearActivity(message = "Selecciona un escenario para recibir eventos."
 
 function markDirty() {
   state.dirty = true;
+  setHmiFreshness(document.querySelector("[data-hmi-console-values]"), false, "Escenario modificado · guarda y despliega para actualizar. Los mandos están bloqueados.");
   elements.save.textContent = "Guardar cambios";
   updateDevicePicker();
 }
@@ -334,6 +390,7 @@ function renderZones() {
     <button ${disabled} type="button" class="tiny-button" data-remove-zone="${index}" aria-label="Eliminar zona ${escapeHtml(zone.name)}">Eliminar zona</button>
   </fieldset>`).join("");
   if (elements.addZone) elements.addZone.disabled = state.status !== "stopped" || state.busy || !canEditScenario();
+  renderFieldRuntimeSettings();
   const hint = document.getElementById("canvas-network-hint");
   if (hint) hint.textContent = state.zones.length ? `${state.zones.length} redes internas · sin rutas entre zonas` : "Una red compartida por escenario";
 }
@@ -377,6 +434,7 @@ const inspector = new Inspector(document.getElementById("inspector"), {
   getZones: () => state.zones,
   getNetworkRoutes: () => state.networkRoutes,
   onExportDeviceProfile: exportDeviceProfile,
+  onExportDeviceProfileCsv: exportDeviceProfileCsv,
   onImportDeviceProfile: importDeviceProfileFromUi,
   onNetworkRoutesChange(routes) {
     state.networkRoutes = routes;
@@ -428,27 +486,51 @@ const inspector = new Inspector(document.getElementById("inspector"), {
       if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
       output.querySelector(":scope > .hmi-refresh-error")?.remove();
       delete output.dataset.refreshError;
+      const devicesById = new Map(canvas.getDevices().map((device) => [device.node_id, device]));
       const valuesHtml = result.values.length
-        ? result.values.map((item) => {
-          const valueControl = canWriteScenario() && item.access === "read_write" && item.data_type === "BOOL"
-            ? `<label class="hmi-command"><input data-hmi-value data-data-type="BOOL" type="checkbox" ${item.value ? "checked" : ""}><span>Activar</span></label>`
-            : canWriteScenario() && item.access === "read_write" && item.data_type === "UINT16"
-              ? `<label class="hmi-command"><span class="sr-only">Nuevo valor para ${escapeHtml(item.address)}</span><input data-hmi-value data-data-type="UINT16" type="number" min="0" max="65535" step="1" value="${escapeHtml(item.value)}"></label>`
-              : canWriteScenario() && item.access === "read_write" && item.data_type === "REAL"
-                ? `<label class="hmi-command"><span class="sr-only">Nueva consigna para ${escapeHtml(item.address)}${item.unit ? ` (${escapeHtml(item.unit)})` : ""}</span><input data-hmi-value data-data-type="REAL" type="number" step="any" ${Number.isFinite(item.min_value) ? `min="${item.min_value}"` : ""} ${Number.isFinite(item.max_value) ? `max="${item.max_value}"` : ""} value="${escapeHtml(item.value)}"></label>`
+        ? [...new Set(result.values.map((item) => item.node_id))].map((targetId) => {
+          const targetValues = result.values.filter((item) => item.node_id === targetId);
+          const targetName = devicesById.get(targetId)?.name || targetId;
+          const points = targetValues.map((item) => {
+            const pointLabel = item.name || item.component_name || item.address;
+            const canWritePoint = canWriteScenario() && item.access === "read_write";
+            const quality = item.communication?.quality || item.quality || "waiting";
+            const valueControl = canWritePoint && item.data_type === "BOOL"
+            ? `<label class="hmi-command"><input data-hmi-value data-data-type="BOOL" aria-label="${item.value ? "Desactivar" : "Activar"} ${escapeHtml(item.name || item.component_name || item.address)}" type="checkbox" ${item.value ? "checked" : ""}><span>${item.value ? "Desactivar" : "Activar"}</span></label>`
+            : canWritePoint && item.data_type === "UINT16"
+              ? `<label class="hmi-command"><span class="sr-only">Nuevo valor para ${escapeHtml(item.name || item.component_name || item.address)}</span><input data-hmi-value data-data-type="UINT16" aria-label="Nuevo valor para ${escapeHtml(item.name || item.component_name || item.address)}" type="number" min="0" max="65535" step="1" value="${escapeHtml(item.value)}"></label>`
+              : canWritePoint && item.data_type === "REAL"
+                ? `<label class="hmi-command"><span class="sr-only">Nueva consigna para ${escapeHtml(item.name || item.component_name || item.address)}${item.unit ? ` (${escapeHtml(item.unit)})` : ""}</span><input data-hmi-value data-data-type="REAL" aria-label="Nueva consigna para ${escapeHtml(item.name || item.component_name || item.address)}" type="number" step="any" ${Number.isFinite(item.min_value) ? `min="${item.min_value}"` : ""} ${Number.isFinite(item.max_value) ? `max="${item.max_value}"` : ""} value="${escapeHtml(item.value)}"></label>`
               : "";
+            const metadata = `<dl><div><dt>Controlador</dt><dd>${escapeHtml(targetName)} · ${escapeHtml(item.node_id)}</dd></div><div><dt>Dirección</dt><dd><code>${escapeHtml(item.address)}</code></dd></div><div><dt>Tipo</dt><dd>${escapeHtml(item.data_type || "—")}</dd></div><div><dt>Permiso</dt><dd>${canWritePoint ? "Lectura y escritura" : item.access === "read_write" ? "Solo lectura · permisos del rol" : "Solo lectura"}</dd></div><div><dt>Calidad</dt><dd>${escapeHtml(quality)}</dd></div></dl>`;
           return `<article class="hmi-point" data-hmi-live-key="point:${escapeHtml(item.node_id)}:${escapeHtml(item.address)}" data-hmi-target-node="${escapeHtml(item.node_id)}" data-hmi-address="${escapeHtml(item.address)}">
-            <div><strong>${escapeHtml(item.name || item.component_name || item.address)}</strong><small>${escapeHtml(item.node_id)} · ${escapeHtml(item.address)}</small></div>
-            <output>${escapeHtml(item.value)}${item.unit ? ` ${escapeHtml(item.unit)}` : ""}</output>
-            ${item.range_diagnostic ? `<small class="hmi-quality" data-quality="out_of_range" role="status">Fuera de rango · ${escapeHtml(item.range_diagnostic.message)}</small>` : item.communication ? `<small class="hmi-quality">${escapeHtml(item.communication.quality)}</small>` : ""}
-            ${valueControl ? `${valueControl}<button class="tiny-button" type="button" data-hmi-write>Escribir</button>` : '<small class="hmi-readonly">Solo lectura</small>'}
+            <div class="hmi-point-main"><strong>${escapeHtml(pointLabel)}</strong><span class="hmi-access ${canWritePoint ? "is-writable" : ""}">${canWritePoint ? "Lectura y escritura" : item.access === "read_write" ? "Solo lectura · permisos del rol" : "Solo lectura"}</span></div>
+            <output aria-label="Valor actual de ${escapeHtml(pointLabel)}">${escapeHtml(item.value ?? "—")}${item.unit ? ` ${escapeHtml(item.unit)}` : ""}</output>
+            ${valueControl ? `<div class="hmi-command-wrap">${valueControl}<button class="tiny-button" type="button" data-hmi-write>Aplicar</button></div>` : '<span class="hmi-readonly">Solo lectura</span>'}
+            <small class="hmi-quality" data-quality="${escapeHtml(quality)}">${({ good: "Comunicación correcta", stale: "Dato antiguo", waiting: "Esperando lectura", error: "Sin comunicación", out_of_range: "Fuera de rango" })[quality] || escapeHtml(quality)}</small>
+            ${item.range_diagnostic ? `<small class="hmi-quality" data-quality="out_of_range" role="status">Fuera de rango · ${escapeHtml(item.range_diagnostic.message)}</small>` : ""}
+            <details class="hmi-point-details"><summary>Detalles</summary><div class="hmi-point-detail-body">${metadata}</div></details>
+            <p class="hmi-action-feedback" data-hmi-action-feedback aria-live="polite"></p>
           </article>`;
+          }).join("");
+          return `<section class="hmi-device-group" data-hmi-live-key="device:${escapeHtml(targetId)}"><header><h4>${escapeHtml(targetName)}</h4><span>${targetValues.length} señales</span></header><div class="hmi-device-points">${points}</div></section>`;
         }).join("")
-        : "<p>No hay valores legibles en los Node IDs configurados.</p>";
-      const alarmsHtml = (result.alarms || []).map(alarm => `<article class="hmi-point" data-hmi-live-key="alarm:${escapeHtml(alarm.target_node_id)}:${escapeHtml(alarm.address)}:${alarm.hmi_owned ? "hmi" : escapeHtml(alarm.scada_node_id || "scada")}"><div><strong>${alarm.active ? "Alarma activa" : alarm.pending ? "Condición pendiente" : "Normal"}</strong><small>${escapeHtml(alarm.target_node_id)} · ${escapeHtml(alarm.address)} · ${escapeHtml(alarm.value ?? "sin dato")}${alarm.hmi_owned ? " · regla HMI" : " · regla SCADA"}${alarm.pending ? ` · retardo ${escapeHtml(alarm.delay_ms)} ms` : ""}${alarm.stale ? " · último estado conocido, esperando lectura" : ""}</small></div><output>${alarm.stale ? "Lectura pendiente" : alarm.pending ? "Esperando retardo" : alarm.active ? alarm.acknowledged ? "Reconocida" : "Sin reconocer" : "—"}</output>${canWriteScenario() && alarm.active && !alarm.acknowledged && !alarm.stale ? `<button class="tiny-button" type="button" data-hmi-ack ${alarm.scada_node_id ? `data-scada="${escapeHtml(alarm.scada_node_id)}"` : ""} data-target="${escapeHtml(alarm.target_node_id)}" data-address="${escapeHtml(alarm.address)}">Reconocer</button>` : ""}</article>`).join("");
-      const alarmHistoryHtml = (result.alarm_history || []).map(item => `<article class="hmi-point" data-hmi-live-key="history:${escapeHtml(item.target_node_id)}:${escapeHtml(item.address)}:${escapeHtml(item.occurred_at)}:${escapeHtml(item.transition)}"><div><strong>${item.transition === "activated" ? "Activada" : "Normalizada"}</strong><small>${escapeHtml(item.target_node_id)} · ${escapeHtml(item.address)} · ${escapeHtml(item.occurred_at)}</small></div><output>${escapeHtml(item.value ?? "—")}</output></article>`).join("");
+        : '<p class="hmi-empty-state">No hay señales configuradas para lectura en esta HMI.</p>';
+      const alarms = result.alarms || [];
+      const activeAlarmCount = alarms.filter((alarm) => alarm.active && !alarm.stale).length;
+      const alarmsHtml = alarms.length ? alarms.map(alarm => {
+        const targetName = devicesById.get(alarm.target_node_id)?.name || alarm.target_node_id;
+        const stateLabel = alarm.stale ? "Lectura pendiente" : alarm.pending ? "Condición pendiente" : alarm.active ? alarm.acknowledged ? "Reconocida" : "Sin reconocer" : "Normal";
+        return `<article class="hmi-point hmi-alarm-point ${alarm.active ? "is-alarm-active" : ""}" data-hmi-live-key="alarm:${escapeHtml(alarm.target_node_id)}:${escapeHtml(alarm.address)}:${alarm.hmi_owned ? "hmi" : escapeHtml(alarm.scada_node_id || "scada")}"><div class="hmi-point-main"><strong>${alarm.active ? "Alarma activa" : alarm.pending ? "Condición pendiente" : "Sin alarma"}</strong><span class="hmi-alarm-source">${alarm.hmi_owned ? "Regla HMI" : "SCADA asociado"}</span></div><output aria-label="Valor de ${escapeHtml(targetName)}, ${escapeHtml(alarm.address)}">${escapeHtml(alarm.value ?? "—")}</output>${canWriteScenario() && alarm.active && !alarm.acknowledged && !alarm.stale ? `<button class="tiny-button" type="button" data-hmi-ack ${alarm.scada_node_id ? `data-scada="${escapeHtml(alarm.scada_node_id)}"` : ""} data-target="${escapeHtml(alarm.target_node_id)}" data-address="${escapeHtml(alarm.address)}">Reconocer</button>` : `<span class="hmi-alarm-state">${stateLabel}</span>`}<small class="hmi-alarm-context">${escapeHtml(targetName)} · ${escapeHtml(alarm.address)}${alarm.pending ? ` · retardo ${escapeHtml(alarm.delay_ms)} ms` : ""}${alarm.stale ? " · último estado conocido" : ""}</small></article>`;
+      }).join("") : '<p class="hmi-empty-state">No hay alarmas asociadas a esta HMI.</p>';
+      const alarmHistory = result.alarm_history || [];
+      const alarmHistoryHtml = alarmHistory.map(item => {
+        const historyTarget = devicesById.get(item.target_node_id)?.name || item.target_node_id;
+        return `<article class="hmi-point hmi-history-point" data-hmi-live-key="history:${escapeHtml(item.target_node_id)}:${escapeHtml(item.address)}:${escapeHtml(item.occurred_at)}:${escapeHtml(item.transition)}"><div class="hmi-point-main"><strong>${item.transition === "activated" ? "Activada" : "Normalizada"}</strong><span>${escapeHtml(historyTarget)}</span></div><output aria-label="Valor histórico de ${escapeHtml(historyTarget)}, ${escapeHtml(item.address)}">${escapeHtml(item.value ?? "—")}</output><small>${escapeHtml(item.address)} · ${escapeHtml(item.occurred_at)}</small></article>`;
+      }).join("");
       output.removeAttribute("aria-busy");
-      updateHmiLiveView(output, `<div class="hmi-live-grid">${valuesHtml}${alarmsHtml ? `<h3 data-hmi-live-key="section:alarms">Alarmas</h3>${alarmsHtml}` : ""}${alarmHistoryHtml ? `<h3 data-hmi-live-key="section:history">Historial de transiciones HMI</h3>${alarmHistoryHtml}` : ""}</div>`);
+      const historySection = `<details class="hmi-history" data-hmi-live-key="section:history"${alarmHistory.length ? "" : " hidden"}><summary>Historial de alarmas <span>${alarmHistory.length}</span></summary><div>${alarmHistoryHtml || ""}</div></details>`;
+      updateHmiLiveView(output, `<div class="hmi-live-grid"><section class="hmi-alarms-section" data-hmi-live-key="section:alarms"><header><h3>Alarmas</h3><span class="hmi-alarm-count ${activeAlarmCount ? "has-active" : ""}">${activeAlarmCount} activas</span></header><div class="hmi-alarm-list">${alarmsHtml}</div>${historySection}</section><section class="hmi-values-section" data-hmi-live-key="section:values"><header><h3>Señales</h3><span>${result.values.length} puntos</span></header>${valuesHtml}</section></div>`);
       return result;
     } catch (error) {
       output.removeAttribute("aria-busy");
@@ -478,6 +560,7 @@ const inspector = new Inspector(document.getElementById("inspector"), {
     }
     state.hmiBusy = true;
     let wrote = false;
+    let writeError = "";
     try {
       const response = await fetch(`/api/scenarios/${state.scenarioId}/hmi/${encodeURIComponent(nodeId)}/write`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(point),
@@ -487,6 +570,7 @@ const inspector = new Inspector(document.getElementById("inspector"), {
       showToast(`Escritura aplicada a ${point.target_node_id} · ${point.address}`);
       wrote = true;
     } catch (error) {
+      writeError = error.message;
       let message = output.querySelector(":scope > .hmi-refresh-error");
       if (!message) {
         message = document.createElement("p");
@@ -499,11 +583,17 @@ const inspector = new Inspector(document.getElementById("inspector"), {
       state.hmiBusy = false;
     }
     if (wrote) {
+      if (document.querySelector("[data-hmi-console-device]")?.value !== nodeId) return;
       const card = [...output.querySelectorAll("[data-hmi-target-node][data-hmi-address]")]
         .find((item) => item.dataset.hmiTargetNode === point.target_node_id && item.dataset.hmiAddress === point.address);
       const input = card?.querySelector("input[data-hmi-value]");
       if (input) clearHmiInputEdited(input);
-      await inspector.onReadHmi(nodeId, output);
+      const latest = await inspector.onReadHmi(nodeId, output);
+      setHmiFreshness(output, Boolean(latest));
+      const updatedCard = [...output.querySelectorAll("[data-hmi-target-node][data-hmi-address]")]
+        .find((item) => item.dataset.hmiTargetNode === point.target_node_id && item.dataset.hmiAddress === point.address);
+      const feedback = updatedCard?.querySelector("[data-hmi-action-feedback]");
+      if (feedback) feedback.textContent = latest ? "Escritura aplicada y lectura actualizada." : "Escritura aplicada; lectura pendiente.";
     } else {
       let message = output.querySelector(":scope > .hmi-refresh-error");
       if (!message) {
@@ -513,6 +603,10 @@ const inspector = new Inspector(document.getElementById("inspector"), {
         output.prepend(message);
       }
       message.textContent = "No se pudo completar la escritura; se mantiene la última lectura.";
+      const card = [...output.querySelectorAll("[data-hmi-target-node][data-hmi-address]")]
+        .find((item) => item.dataset.hmiTargetNode === point.target_node_id && item.dataset.hmiAddress === point.address);
+      const feedback = card?.querySelector("[data-hmi-action-feedback]");
+      if (feedback) feedback.textContent = `No se pudo aplicar: ${writeError}`;
     }
   },
   async onAcknowledgeHmi(nodeId, alarm, output) {
@@ -525,6 +619,7 @@ const inspector = new Inspector(document.getElementById("inspector"), {
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
       state.hmiBusy = false;
+      if (document.querySelector("[data-hmi-console-device]")?.value !== nodeId) return;
       await inspector.onReadHmi(nodeId, output);
     } catch (error) { setLiveMessage(output, `No se pudo reconocer la alarma: ${error.message}`); }
     finally { state.hmiBusy = false; }
@@ -555,7 +650,7 @@ const inspector = new Inspector(document.getElementById("inspector"), {
         if (!snapshotResponse.ok) throw new Error(snapshot.detail || `HTTP ${snapshotResponse.status}`);
       } else {
         const last = history.samples?.at(-1);
-        snapshot = { values: last?.values || [], alarms: [] };
+        snapshot = { values: last?.values || [], alarms: [], dropped_samples: history.dropped_samples };
       }
       const rules = liveData ? inspector.data?.config?.alarms || [] : [];
       output.querySelector(":scope > .hmi-refresh-error")?.remove();
@@ -567,8 +662,9 @@ const inspector = new Inspector(document.getElementById("inspector"), {
       };
       const alarmHtml = (snapshot.alarms || []).map(alarm => `<article class="hmi-point" data-hmi-live-key="scada-alarm:${escapeHtml(alarm.target_node_id)}:${escapeHtml(alarm.address)}"><div><strong>${alarm.active ? "Alarma activa" : alarm.pending ? "Condición pendiente" : "Normal"}</strong><small>${escapeHtml(alarm.target_node_id)} · ${escapeHtml(alarm.address)} · valor ${escapeHtml(alarm.value ?? "sin dato")}${alarm.pending ? ` · retardo ${escapeHtml(alarm.delay_ms)} ms` : ""}${alarm.stale ? " · último estado conocido, esperando lectura" : ""}</small></div><output>${alarm.stale ? "Lectura pendiente" : alarm.pending ? "Esperando retardo" : alarm.active ? alarm.acknowledged ? "Reconocida" : "Sin reconocer" : "—"}</output>${canWriteScenario() && alarm.active && !alarm.acknowledged && !alarm.stale ? `<button class="tiny-button" data-scada-ack data-target="${escapeHtml(alarm.target_node_id)}" data-address="${escapeHtml(alarm.address)}">Reconocer</button>` : ""}</article>`).join("");
       const exportLink = `<p><a class="button button-secondary" href="${base}/history/export.csv">Descargar histórico CSV</a></p>`;
-      const bufferWarning = liveData && Number(snapshot.dropped_samples) > 0
-        ? `<p class="hmi-quality" role="status">El buffer durable ha descartado ${escapeHtml(snapshot.dropped_samples)} muestras por alcanzar su capacidad. Revisa el histórico para detectar huecos.</p>`
+      const droppedSamples = Math.max(Number(history.dropped_samples) || 0, Number(snapshot.dropped_samples) || 0);
+      const bufferWarning = droppedSamples > 0
+        ? `<p class="hmi-quality" role="status">El buffer durable ha descartado ${escapeHtml(droppedSamples)} muestras por alcanzar su capacidad. Revisa el histórico para detectar huecos.</p>`
         : "";
       const gridMarkup = `<div class="hmi-live-grid">${points.map(point => {
         const valueControl = liveData && canWriteScenario() && point.access === "read_write" && point.data_type === "BOOL"
@@ -655,7 +751,18 @@ const canvas = new ScenarioCanvas(document.getElementById("drawflow"), {
   onError: (message) => showToast(message, "error"),
 });
 
-document.querySelector("[data-hmi-console-device]")?.addEventListener("change", () => refreshHmiConsole());
+document.querySelector("[data-hmi-console-device]")?.addEventListener("change", () => {
+  state.hmiConsoleGeneration += 1;
+  state.hmiConsoleBusy = false;
+  const output = document.querySelector("[data-hmi-console-values]");
+  output?.replaceChildren();
+  output?.removeAttribute("data-stale");
+  const readTime = document.querySelector("[data-hmi-read-time]");
+  if (readTime) readTime.textContent = "Sin lecturas";
+  const status = document.querySelector("[data-hmi-console-status]");
+  if (status) status.textContent = document.querySelector("[data-hmi-console-device]")?.value ? "Consultando la HMI seleccionada…" : "Selecciona una HMI configurada.";
+  refreshHmiConsole();
+});
 document.querySelector("[data-hmi-console-refresh]")?.addEventListener("click", () => refreshHmiConsole());
 document.querySelector("[data-hmi-configure]")?.addEventListener("click", () => {
   const nodeId = document.querySelector("[data-hmi-console-device]")?.value;
@@ -728,6 +835,7 @@ const fieldUI = new FieldEditor(canvas, document.getElementById('inspector'), {
   getStatus: () => state.status, getScenarioId: () => state.scenarioId, isDirty: () => state.dirty,
   canOperate: canOperateScenario,
   getZones: () => state.zones,
+  getFieldRuntimeZone: () => state.fieldRuntime.zone_id || null,
 });
 
 setInterval(() => {
@@ -794,23 +902,75 @@ const logStream = new ScenarioLogStream({
 async function renderPalette() {
   try { configureNodeCatalog(await scenarioApi.catalog()); }
   catch (error) { showToast(`No se pudo actualizar el catálogo: ${error.message}`, "error"); }
-  elements.palette.innerHTML = listNodeTypes().sort((a,b) => Number(b.type.startsWith('field-')) - Number(a.type.startsWith('field-')))
-    .map(
-      (definition, index, definitions) => `${index === 0 ? '<header class="catalog-group"><h2>Elementos de campo independientes</h2><p>Añade sensores, actuadores, tuberías, distribuidores y colectores al mapa; conecta las señales a un PLC después.</p></header>' : !definition.type.startsWith('field-') && definitions[index - 1].type.startsWith('field-') ? '<header class="catalog-group"><h2>Controladores y dispositivos de red</h2><p>Conecta los elementos de campo a estos dispositivos.</p></header>' : ''}
-        <button type="button" class="palette-node" draggable="true" data-node-type="${definition.type}" aria-label="Añadir ${escapeHtml(definition.label)}">
-          <span class="palette-icon">${definition.icon}</span>
-          <span><strong>${escapeHtml(definition.label)}</strong><small>${escapeHtml(definition.description)}</small></span>
-          <span class="drag-handle" aria-hidden="true">＋</span>
-        </button>`,
-    )
-    .join("");
-  elements.palette.querySelectorAll("[data-node-type]").forEach((item) => {
-    item.addEventListener("dragstart", (event) => {
-      event.dataTransfer.setData("application/x-anvil-node", item.dataset.nodeType);
-      event.dataTransfer.effectAllowed = "copy";
+  const groups = [
+    { id: "field", title: "Campo y proceso", description: "Sensores, actuadores y elementos físicos. Añádelos al mapa y conecta después sus señales a un controlador." },
+    { id: "controllers", title: "PLC y protocolos", description: "Controladores simulados que ejecutan lógica y exponen señales mediante S7 o Modbus." },
+    { id: "operation", title: "Operación y red", description: "Equipos de supervisión, operación y conectividad del laboratorio." },
+  ];
+  const categoryOf = (type) => type.startsWith("field-") ? "field"
+    : ["plc-s7", "modbus-tcp"].includes(type) ? "controllers" : "operation";
+  const definitions = listNodeTypes();
+  elements.palette.innerHTML = `
+    <div class="catalog-controls">
+      <label class="catalog-search"><span>Buscar en el catálogo</span><input type="search" data-catalog-search placeholder="Ej.: válvula, Modbus, sensor…" autocomplete="off"></label>
+      <div class="catalog-filters" role="group" aria-label="Filtrar elementos por función">
+        <button type="button" data-catalog-filter="all" aria-pressed="true">Todo</button>
+        <button type="button" data-catalog-filter="field" aria-pressed="false">Campo</button>
+        <button type="button" data-catalog-filter="controllers" aria-pressed="false">PLC y protocolos</button>
+        <button type="button" data-catalog-filter="operation" aria-pressed="false">Operación y red</button>
+      </div>
+      <p class="catalog-count" data-catalog-count role="status" aria-live="polite"></p>
+    </div>
+    <div class="catalog-results" data-catalog-results></div>`;
+
+  const search = elements.palette.querySelector("[data-catalog-search]");
+  const results = elements.palette.querySelector("[data-catalog-results]");
+  const count = elements.palette.querySelector("[data-catalog-count]");
+  const normalize = (value) => String(value ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+  let activeCategory = "all";
+  const renderItems = () => {
+    const query = normalize(search.value.trim());
+    const matches = definitions.filter((definition) => {
+      if (activeCategory !== "all" && categoryOf(definition.type) !== activeCategory) return false;
+      return !query || normalize(`${definition.label} ${definition.shortLabel || ""} ${definition.type} ${definition.description}`).includes(query);
     });
-    item.addEventListener("click", () => {
-      if (state.busy || state.status !== "stopped") return;
+    const matchingGroups = groups.map((group) => ({
+      ...group,
+      items: matches.filter((definition) => categoryOf(definition.type) === group.id),
+    })).filter((group) => group.items.length);
+    results.innerHTML = matchingGroups.map((group) => `
+      <section class="catalog-group" aria-labelledby="catalog-heading-${group.id}">
+        <header><div><h2 id="catalog-heading-${group.id}">${group.title}</h2><p>${group.description}</p></div><span>${group.items.length}</span></header>
+        <div class="catalog-items">${group.items.map((definition) => `
+          <button type="button" class="palette-node" draggable="true" data-node-type="${escapeHtml(definition.type)}" data-catalog-category="${group.id}">
+            <span class="palette-icon" aria-hidden="true">${escapeHtml(definition.icon || "OT")}</span>
+            <span class="palette-copy"><strong>${escapeHtml(definition.label)}</strong><small>${escapeHtml(definition.description || "Dispositivo del escenario.")}</small></span>
+            <span class="palette-add" aria-hidden="true"><b>＋</b><small>Añadir</small></span>
+          </button>`).join("")}</div>
+      </section>`).join("");
+    count.textContent = matches.length === 1 ? "1 elemento" : `${matches.length} elementos`;
+    if (!matches.length) results.innerHTML = '<p class="catalog-empty">No encontramos elementos con ese nombre. Prueba otra búsqueda o elige «Todo».</p>';
+  };
+  elements.palette.querySelector(".catalog-filters").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-catalog-filter]");
+    if (!button) return;
+    activeCategory = button.dataset.catalogFilter;
+    elements.palette.querySelectorAll("[data-catalog-filter]").forEach((filter) => filter.setAttribute("aria-pressed", String(filter === button)));
+    renderItems();
+  });
+  search.addEventListener("input", renderItems);
+  renderItems();
+  elements.palette.addEventListener("dragstart", (event) => {
+    const item = event.target.closest("[data-node-type]");
+    if (!item) return;
+    event.dataTransfer.setData("application/x-anvil-node", item.dataset.nodeType);
+    event.dataTransfer.effectAllowed = "copy";
+  });
+  elements.palette.addEventListener("click", (event) => {
+      const item = event.target.closest("[data-node-type]");
+      if (!item) return;
+      if (state.busy) { showToast("Espera a que termine la operación actual para añadir elementos.", "error"); return; }
+      if (state.status !== "stopped") { showToast("Detén el escenario antes de añadir o cambiar dispositivos.", "error"); return; }
       try {
       const index = canvas.count() + 1;
       const columns = window.innerWidth >= 1200 ? 3 : window.innerWidth >= 900 ? 2 : 1;
@@ -823,7 +983,6 @@ async function renderPalette() {
       markDirty();
       showWorkspace("config");
       } catch (error) { showToast(error.message, "error"); }
-    });
   });
 }
 
@@ -992,6 +1151,8 @@ function resetScenario() {
   canvas.setEgressRules([]);
   canvas.setNetworkRouteEndpoints([]);
   state.zones = [];
+  state.fieldRuntime = { cycle_ms: 100, bridge_timeout_ms: 2000, synchronization_timeout_ms: 50, zone_id: null };
+  renderFieldRuntimeSettings();
   renderZones();
   elements.name.value = "Nueva línea OT";
   elements.subnet.value = "172.30.100.0/24";
@@ -1042,6 +1203,8 @@ async function openScenario(scenarioId, { confirmed = false } = {}) {
     elements.name.value = scenario.name;
     elements.subnet.value = scenario.network.subnet;
     state.zones = scenario.network.zones || [];
+    state.fieldRuntime = scenario.field_runtime || { cycle_ms: 100, bridge_timeout_ms: 2000, synchronization_timeout_ms: 50, zone_id: null };
+    renderFieldRuntimeSettings();
     renderZones();
     canvas.loadTopology(scenario.canvas, scenario.devices, scenario.field_objects || [], scenario.signal_connections || [], scenario.process_connections || []);
     updateDevicePicker();
@@ -1138,8 +1301,40 @@ function buildPayload() {
       throw new Error("Configura la ruta TCP entre zonas desde el inspector o quita el objetivo remoto.");
     }
   }
-  return { name, network: { subnet, zones, egress_rules: state.egressRules }, devices, canvas: canvas.exportTopology(), field_objects: fields, signal_connections: canvas.signalConnections, process_connections: canvas.processConnections, network_routes, network_connections: canvas.networkConnections };
+  return { name, network: { subnet, zones, egress_rules: state.egressRules }, devices, canvas: canvas.exportTopology(), field_objects: fields, signal_connections: canvas.signalConnections, process_connections: canvas.processConnections, field_runtime: state.fieldRuntime, network_routes, network_connections: canvas.networkConnections };
 }
+
+function renderFieldRuntimeSettings() {
+  if (elements.fieldRuntimeZone) {
+    if (state.fieldRuntime.zone_id && !state.zones.some(zone => zone.zone_id === state.fieldRuntime.zone_id)) {
+      state.fieldRuntime.zone_id = null;
+    }
+    const selected = state.fieldRuntime.zone_id || "";
+    elements.fieldRuntimeZone.innerHTML = '<option value="">Automática (zona de campo conectada)</option>' + state.zones.map(zone => `<option value="${escapeHtml(zone.zone_id)}">${escapeHtml(zone.name)} · ${escapeHtml(zone.purdue_level)}</option>`).join("");
+    elements.fieldRuntimeZone.value = selected;
+    elements.fieldRuntimeZone.disabled = state.status !== "stopped" || state.busy || !canEditScenario();
+  }
+  if (elements.fieldCycleMs) elements.fieldCycleMs.value = state.fieldRuntime.cycle_ms;
+  if (elements.fieldSyncTimeoutMs) elements.fieldSyncTimeoutMs.value = state.fieldRuntime.synchronization_timeout_ms;
+  if (elements.fieldBridgeTimeoutMs) elements.fieldBridgeTimeoutMs.value = state.fieldRuntime.bridge_timeout_ms;
+}
+
+function updateFieldRuntimeSettings() {
+  if (!elements.fieldCycleMs || !elements.fieldBridgeTimeoutMs || !elements.fieldSyncTimeoutMs || state.status !== "stopped") return;
+  state.fieldRuntime = {
+    cycle_ms: Number(elements.fieldCycleMs.value),
+    bridge_timeout_ms: Number(elements.fieldBridgeTimeoutMs.value),
+    synchronization_timeout_ms: Number(elements.fieldSyncTimeoutMs.value),
+    zone_id: elements.fieldRuntimeZone?.value || null,
+  };
+  markDirty();
+  if (fieldUI.selected) fieldUI.render();
+}
+
+elements.fieldCycleMs?.addEventListener("change", updateFieldRuntimeSettings);
+elements.fieldSyncTimeoutMs?.addEventListener("change", updateFieldRuntimeSettings);
+elements.fieldBridgeTimeoutMs?.addEventListener("change", updateFieldRuntimeSettings);
+elements.fieldRuntimeZone?.addEventListener("change", updateFieldRuntimeSettings);
 
 elements.addZone?.addEventListener("click", () => {
   if (state.status !== "stopped") return;
@@ -1222,6 +1417,7 @@ async function deployScenario() {
       }
     }
     updateStatus("deploying");
+    startDeploymentElapsed();
     addActivity("Orden de despliegue enviada", "info");
     const runtime = await scenarioApi.deploy(saved.id);
     updateStatus(runtime.status, runtime.containers);
@@ -1274,6 +1470,7 @@ async function deployScenario() {
       if (runtime) updateStatus(runtime.status, runtime.containers);
     }
   } finally {
+    if (state.status === "deploying") stopDeploymentElapsed(false);
     setBusy(false);
   }
 }
@@ -1381,6 +1578,21 @@ async function exportDeviceProfile(nodeId) {
   } catch (error) { showToast(`No se pudo exportar el perfil: ${error.message}`, "error"); }
 }
 
+async function exportDeviceProfileCsv(nodeId) {
+  if (!state.scenarioId) return;
+  try {
+    const csv = await scenarioApi.exportDeviceProfileCsv(state.scenarioId, nodeId);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const safeNodeId = String(nodeId).replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 80) || "device";
+    link.href = url;
+    link.download = `anvil-device-${safeNodeId}-map.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) { showToast(`No se pudo exportar el mapa: ${error.message}`, "error"); }
+}
+
 async function importDeviceProfileFromUi(profile, sourceNodeId) {
   if (!state.scenarioId || !canEditScenario()) return showToast("No tienes permiso para editar este escenario.", "error");
   if (state.status !== "stopped") return showToast("Detén el escenario antes de importar un perfil.", "error");
@@ -1483,11 +1695,15 @@ function bindActions() {
   document.getElementById("inspector").addEventListener("anvil-node-lifecycle", async (event) => {
     if (!state.scenarioId || state.busy) return;
     const { nodeId, action } = event.detail;
+    if (action === "destroy" && !window.confirm(
+      `Se eliminará el contenedor de ${nodeId}. La configuración se conservará y no se recreará automáticamente. `
+      + "Podrás reconstruirlo manualmente o al volver a desplegar el escenario. ¿Continuar?"
+    )) return;
     setBusy(true);
     try {
       const runtime = await scenarioApi.nodeLifecycle(state.scenarioId, nodeId, action);
       updateStatus(runtime.status, runtime.containers);
-      const labels = { start: "iniciado", stop: "detenido", restart: "reiniciado", pause: "pausado", resume: "reanudado", recreate: "reconstruido" };
+      const labels = { start: "iniciado", stop: "detenido", restart: "reiniciado", pause: "pausado", resume: "reanudado", recreate: "reconstruido", destroy: "destruido" };
       addActivity(`${nodeId}: ${labels[action] || action}`, "success");
       showToast(`Nodo ${labels[action] || action}`);
     } catch (error) {

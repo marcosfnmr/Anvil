@@ -1,3 +1,4 @@
+import { plcControlLinks } from "./plc-control-links.mjs?v=complete-plc-logic-links-20261026";
 // Legacy components stay attached to their controller; independent objects use FieldEditor.
 const escape = (value) => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#039;');
 const labels = { valve: 'Válvula', motor: 'Motor', pump: 'Bomba', analog_sensor: 'Sensor', digital_input: 'Entrada digital', alarm: 'Alarma', remote_input: 'Entrada remota S7', coil: 'Coil', discrete_input: 'Discrete input', holding_register: 'Holding register', input_register: 'Input register' };
@@ -199,16 +200,22 @@ export class ProcessMap {
       const points = (pointsByNode.get(card.dataset.parentId) || []).slice(start, start + (components[index]?.type === 'pump' ? 2 : 1));
       const output = card.querySelector('.field-values');
       card.dataset.state = 'unknown';
-      if (!snapshot.running) { output.textContent = 'Sin lectura · escenario detenido'; continue; }
-      if (snapshot.errors.has(card.dataset.parentId)) { output.textContent = 'Sin conexión · valor no disponible'; card.dataset.state = 'error'; continue; }
+      card.dataset.quality = 'waiting';
+      if (!snapshot.running) { output.textContent = 'No se consulta mientras el escenario está detenido.'; card.dataset.quality = 'stopped'; continue; }
+      if (snapshot.errors.has(card.dataset.parentId)) { output.textContent = 'El PLC no responde. El valor no está disponible.'; card.dataset.state = 'error'; card.dataset.quality = 'error'; continue; }
+      let waiting = false;
+      let stale = false;
+      let failed = false;
       output.textContent = points.map((p) => {
         const v = snapshot.values.get(`${p.node_id}:${p.address}`);
-        if (!v || v.communication?.quality === 'waiting') return `${p.address}: esperando lectura`;
-        if (v.communication?.quality === 'stale') card.dataset.state = 'stale';
+        if (!v || v.communication?.quality === 'waiting') { waiting = true; return `${p.address}: esperando la primera lectura`; }
+        if (v.communication?.quality === 'error') { failed = true; return `${p.address}: error de comunicación`; }
+        if (v.communication?.quality === 'stale') { stale = true; card.dataset.state = 'stale'; }
         else if (typeof v.value === 'boolean') card.dataset.state = v.value ? 'on' : 'off';
         const value = typeof v.value === 'boolean' ? (card.dataset.componentType === 'valve' ? (v.value ? 'Abierta' : 'Cerrada') : (v.value ? 'Activo' : 'Inactivo')) : Number(v.value).toLocaleString('es-ES', { maximumFractionDigits: 2 });
-        return `${value}${typeof v.value !== 'boolean' && p.unit ? ` ${p.unit}` : ''} · ${p.address}${v.communication?.quality === 'stale' ? ' · Obsoleto' : ''}`;
+        return `${value}${typeof v.value !== 'boolean' && p.unit ? ` ${p.unit}` : ''} · ${p.address}`;
       }).join('\n') || 'Esperando mapa de señales';
+      card.dataset.quality = failed ? 'error' : stale ? 'stale' : waiting ? 'waiting' : points.length ? 'good' : 'waiting';
     }
     this.drawLinks();
   }
@@ -338,15 +345,13 @@ export class ProcessMap {
     for (const [, node] of devices) {
       if (node.data.device_type !== 'plc-s7') continue;
       const config = node.data.config || {};
-      const rules = [
-        ...(config.control_rules || []).map((rule) => ({ name: rule.name, inputs: [rule.input_component], output: rule.output_component })),
-        ...(config.timers || []).map((rule) => ({ name: rule.name, inputs: [rule.input_component], output: rule.output_component })),
-        ...(config.boolean_rules || []).map((rule) => ({ name: rule.name, inputs: [rule.input_a_component, rule.input_b_component], output: rule.output_component })),
-      ];
+      const rules = plcControlLinks(config);
       for (const rule of rules) {
-        const target = controlEndpoint(node.data, rule.output);
-        for (const input of rule.inputs) {
-          addControl(controlEndpoint(node.data, input), target, rule.name);
+        for (const output of rule.outputs) {
+          const target = controlEndpoint(node.data, output);
+          for (const input of rule.inputs) {
+            addControl(controlEndpoint(node.data, input), target, rule.name);
+          }
         }
       }
     }

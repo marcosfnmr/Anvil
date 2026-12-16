@@ -22,6 +22,7 @@ class ControlLogic:
         latches: list[dict[str, Any]] | None = None,
         counters: list[dict[str, Any]] | None = None,
         sequences: list[dict[str, Any]] | None = None,
+        edge_triggers: list[dict[str, Any]] | None = None,
         clock=time.monotonic,
         safe_off_inputs_provider=None,
         retained_state: dict[str, Any] | None = None,
@@ -34,6 +35,8 @@ class ControlLogic:
         self.counter_values: dict[str, int] = {}
         self.counter_previous: dict[str, bool] = {}
         self.sequences = sequences or []
+        self.edge_triggers = edge_triggers or []
+        self.edge_previous: dict[str, bool] = {}
         self.sequence_steps: dict[str, int] = {}
         self.sequence_previous: dict[str, bool] = {}
         self.db_buffers = db_buffers
@@ -48,8 +51,17 @@ class ControlLogic:
             self._restore_state(retained_state.get("state", {}))
 
     def _fingerprint(self) -> str:
+        boolean_rules = [
+            {key: value for key, value in rule.items()
+             if key not in {"extra_inputs", "parallel_branches"} or value}
+            for rule in self.boolean_rules
+        ]
         config = {"rules": self.rules, "timers": self.timers, "boolean_rules": self.boolean_rules,
                   "latches": self.latches, "counters": self.counters, "sequences": self.sequences}
+        config["boolean_rules"] = boolean_rules
+        # Keep pre-edge-trigger retained-state fingerprints stable for legacy configs.
+        if self.edge_triggers:
+            config["edge_triggers"] = self.edge_triggers
         encoded = json.dumps(config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         return hashlib.sha256(encoded).hexdigest()
 
@@ -65,6 +77,7 @@ class ControlLogic:
             "counter_previous": self.counter_previous,
             "sequence_steps": self.sequence_steps,
             "sequence_previous": self.sequence_previous,
+            "edge_previous": self.edge_previous,
             "timer_elapsed_ms": {name: max(0, (now - started) * 1000) for name, started in self.timer_started.items()},
             "timer_previous": self.timer_previous,
         }}
@@ -87,6 +100,7 @@ class ControlLogic:
         self.sequence_steps = {name: min(value, len(next(x for x in self.sequences if x["name"] == name)["steps"]) - 1)
                                for name, value in self.sequence_steps.items()}
         self.sequence_previous = valid_map("sequence_previous", names(self.sequences), lambda value: type(value) is bool)
+        self.edge_previous = valid_map("edge_previous", names(self.edge_triggers), lambda value: type(value) is bool)
         self.timer_previous = valid_map("timer_previous", names(self.timers), lambda value: type(value) is bool)
         elapsed = valid_map("timer_elapsed_ms", names(self.timers), lambda value: type(value) in (int, float) and math.isfinite(value) and value >= 0)
         now = self.clock()
@@ -127,24 +141,52 @@ class ControlLogic:
                 if state else output_buffer[rule["output_byte_offset"]] & ~mask
             )
         for rule in self.boolean_rules:
-            if (rule["input_a_db"], rule["input_a_byte_offset"], rule["input_a_bit_offset"]) in safe_off_inputs or (
-                rule["input_b_db"], rule["input_b_byte_offset"], rule["input_b_bit_offset"]
-            ) in safe_off_inputs:
+            contacts = [
+                (rule["input_a_db"], rule["input_a_byte_offset"], rule["input_a_bit_offset"], rule.get("input_a_negated", False)),
+                (rule["input_b_db"], rule["input_b_byte_offset"], rule["input_b_bit_offset"], rule.get("input_b_negated", False)),
+                *((item["db"], item["byte_offset"], item["bit_offset"], item.get("negated", False))
+                  for item in rule.get("extra_inputs", [])),
+            ]
+            branch_contacts = [contact
+                               for branch in rule.get("parallel_branches", [])
+                               for contact in branch.get("contacts", [])]
+            all_contacts = [*contacts, *((item["db"], item["byte_offset"], item["bit_offset"], item.get("negated", False))
+                                         for item in branch_contacts)]
+            if any((db, offset, bit) in safe_off_inputs for db, offset, bit, _ in all_contacts):
                 self._write_bool(rule["output_db"], rule["output_byte_offset"], rule["output_bit_offset"], False)
                 continue
-            input_a = self.db_buffers[rule["input_a_db"]][rule["input_a_byte_offset"]]
-            input_b = self.db_buffers[rule["input_b_db"]][rule["input_b_byte_offset"]]
-            a = bool(input_a & (1 << rule["input_a_bit_offset"]))
-            b = bool(input_b & (1 << rule["input_b_bit_offset"]))
-            if rule.get("input_a_negated", False):
-                a = not a
-            if rule.get("input_b_negated", False):
-                b = not b
-            result = {"and": a and b, "or": a or b, "xor": a != b}[rule["operator"]]
+            values = []
+            for db, offset, bit, negated in contacts:
+                value = bool(self.db_buffers[db][offset] & (1 << bit))
+                values.append(not value if negated else value)
+            if rule["operator"] == "and":
+                result = all(values)
+            elif rule["operator"] == "or":
+                result = any(values)
+            else:
+                result = sum(values) % 2 == 1
+            if rule.get("parallel_branches"):
+                result = result or any(
+                    all((not bool(self.db_buffers[item["db"]][item["byte_offset"]]
+                                      & (1 << item["bit_offset"]))) if item.get("negated", False)
+                        else bool(self.db_buffers[item["db"]][item["byte_offset"]]
+                                  & (1 << item["bit_offset"]))
+                        for item in branch["contacts"])
+                    for branch in rule["parallel_branches"]
+                )
             output_buffer = self.db_buffers[rule["output_db"]]
             offset = rule["output_byte_offset"]
             mask = 1 << rule["output_bit_offset"]
             output_buffer[offset] = output_buffer[offset] | mask if result else output_buffer[offset] & ~mask
+        for trigger in self.edge_triggers:
+            active = bool(self.db_buffers[trigger["input_db"]][trigger["input_byte_offset"]]
+                          & (1 << trigger["input_bit_offset"]))
+            stale = (trigger["input_db"], trigger["input_byte_offset"], trigger["input_bit_offset"]) in safe_off_inputs
+            previous = self.edge_previous.get(trigger["name"], False)
+            pulse = (active and not previous) if trigger.get("mode", "r_trig") == "r_trig" else (previous and not active)
+            self.edge_previous[trigger["name"]] = False if stale else active
+            self._write_bool(trigger["output_db"], trigger["output_byte_offset"], trigger["output_bit_offset"],
+                             pulse and not stale)
         for latch in self.latches:
             if (latch["set_db"], latch["set_byte_offset"], latch["set_bit_offset"]) in safe_off_inputs or (
                 latch["reset_db"], latch["reset_byte_offset"], latch["reset_bit_offset"]
@@ -160,7 +202,14 @@ class ControlLogic:
             offset = latch["output_byte_offset"]
             mask = 1 << latch["output_bit_offset"]
             current = self.latch_values.get(latch["name"], bool(output_buffer[offset] & mask))
-            state = False if reset_active else True if set_active else current
+            if set_active and reset_active:
+                state = latch.get("priority", "reset") == "set"
+            elif set_active:
+                state = True
+            elif reset_active:
+                state = False
+            else:
+                state = current
             self.latch_values[latch["name"]] = state
             output_buffer[offset] = output_buffer[offset] | mask if state else output_buffer[offset] & ~mask
         for counter in self.counters:
@@ -217,7 +266,18 @@ class ControlLogic:
             input_buffer = self.db_buffers[timer["input_db"]]
             input_mask = 1 << timer["input_bit_offset"]
             active = bool(input_buffer[timer["input_byte_offset"]] & input_mask)
-            if timer.get("mode", "ton") == "tof":
+            mode = timer.get("mode", "ton")
+            if mode == "tp":
+                previous = self.timer_previous.get(timer["name"], False)
+                started = self.timer_started.get(timer["name"])
+                if active and not previous and started is None:
+                    started = now
+                    self.timer_started[timer["name"]] = started
+                done = started is not None and (now - started) * 1000 < timer["preset_ms"]
+                if started is not None and not done:
+                    self.timer_started.pop(timer["name"], None)
+                self.timer_previous[timer["name"]] = active
+            elif mode == "tof":
                 previous = self.timer_previous.get(timer["name"], False)
                 if active:
                     self.timer_started.pop(timer["name"], None)

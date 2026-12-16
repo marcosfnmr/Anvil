@@ -55,6 +55,13 @@ class NetworkRouteEvent(BaseModel):
     kind: Literal["network_route"]
     route_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
     action: Literal["interrupt", "restore"]
+    duration_seconds: StrictInt | None = Field(default=None, ge=1, le=86_400)
+
+    @model_validator(mode="after")
+    def validate_duration(self) -> "NetworkRouteEvent":
+        if self.action == "restore" and self.duration_seconds is not None:
+            raise ValueError("restore route events cannot contain a duration")
+        return self
 
 
 class ModbusRewriteRule(BaseModel):
@@ -91,6 +98,7 @@ class ModbusInterceptionEvent(BaseModel):
     route_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
     action: Literal["set", "clear"]
     rules: list[ModbusRewriteRule] = Field(default_factory=list, max_length=32)
+    duration_seconds: StrictInt | None = Field(default=None, ge=1, le=86_400)
 
     @model_validator(mode="after")
     def validate_action_rules(self) -> "ModbusInterceptionEvent":
@@ -98,6 +106,8 @@ class ModbusInterceptionEvent(BaseModel):
             raise ValueError("set interception events require at least one rewrite rule")
         if self.action == "clear" and self.rules:
             raise ValueError("clear interception events cannot contain rewrite rules")
+        if self.action == "clear" and self.duration_seconds is not None:
+            raise ValueError("clear interception events cannot contain a duration")
         ids = [rule.rule_id for rule in self.rules]
         points = [(rule.unit_id, rule.function_code, rule.phase, rule.address) for rule in self.rules]
         if len(ids) != len(set(ids)) or len(points) != len(set(points)):
@@ -213,6 +223,14 @@ class PointValueObjective(BaseModel):
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte"]
     value: StrictBool | StrictInt | StrictFloat
     duration_seconds: float = Field(default=0, ge=0, le=86_400, allow_inf_nan=False)
+    expectation: Literal["met", "not_met"] = "met"
+    fail_fast: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_fail_fast(self) -> "PointValueObjective":
+        if self.fail_fast and self.expectation != "not_met":
+            raise ValueError("fail_fast is only valid when a point condition is expected not to be met")
+        return self
 
 
 class FieldValueObjective(BaseModel):
@@ -221,10 +239,24 @@ class FieldValueObjective(BaseModel):
     weight: StrictInt = Field(default=1, ge=1, le=100)
     kind: Literal["field_value"]
     object_id: ExerciseId
-    property: Literal["state", "fault", "value", "opening_pct", "flow", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm"]
+    property: Literal[
+        "state", "fault", "value", "command", "opening_pct", "speed_pct", "flow",
+        "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "volume_liters",
+        "inflow_lpm", "outflow_lpm", "temperature_c", "overflow_liters", "overflow_lpm",
+        "process_in", "process_out", "process_in_a", "process_in_b",
+        "process_out_a", "process_out_b", "concentration_mg_l", "heat_kw",
+    ]
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte"]
     value: StrictBool | StrictInt | StrictFloat
     duration_seconds: float = Field(default=0, ge=0, le=86_400, allow_inf_nan=False)
+    expectation: Literal["met", "not_met"] = "met"
+    fail_fast: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_fail_fast(self) -> "FieldValueObjective":
+        if self.fail_fast and self.expectation != "not_met":
+            raise ValueError("fail_fast is only valid when a field condition is expected not to be met")
+        return self
 
 
 class FieldTrendObjective(BaseModel):
@@ -234,17 +266,36 @@ class FieldTrendObjective(BaseModel):
     weight: StrictInt = Field(default=1, ge=1, le=100)
     kind: Literal["field_trend"]
     object_id: ExerciseId
-    property: Literal["value", "opening_pct", "flow", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm"]
+    property: Literal[
+        "value", "opening_pct", "speed_pct", "flow", "pressure_kpa", "pressure_in_kpa",
+        "pressure_drop_kpa", "volume_liters", "inflow_lpm", "outflow_lpm", "temperature_c",
+        "overflow_liters", "overflow_lpm", "process_in", "process_out", "process_in_a",
+        "process_in_b", "process_out_a", "process_out_b", "concentration_mg_l", "heat_kw",
+    ]
     direction: Literal["rising", "falling", "stable"]
     window_seconds: StrictInt = Field(ge=2, le=300)
     minimum_delta: StrictFloat | StrictInt = Field(default=0, ge=0, le=3.4e38, allow_inf_nan=False)
+    expectation: Literal["met", "not_met"] = "met"
+    fail_fast: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_fail_fast(self) -> "FieldTrendObjective":
+        if self.fail_fast and self.expectation != "not_met":
+            raise ValueError("fail_fast is only valid when a field trend is expected not to be met")
+        return self
 
 
 class FieldSequenceStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     object_id: ExerciseId
-    property: Literal["state", "fault", "value", "opening_pct", "flow", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm"]
+    property: Literal[
+        "state", "fault", "value", "command", "opening_pct", "speed_pct", "flow",
+        "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "volume_liters",
+        "inflow_lpm", "outflow_lpm", "temperature_c", "overflow_liters", "overflow_lpm",
+        "process_in", "process_out", "process_in_a", "process_in_b",
+        "process_out_a", "process_out_b", "concentration_mg_l", "heat_kw",
+    ]
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte"]
     value: StrictBool | StrictInt | StrictFloat
 
@@ -272,6 +323,14 @@ class FieldSequenceObjective(BaseModel):
     kind: Literal["field_sequence"]
     steps: list[FieldSequenceStep] = Field(min_length=2, max_length=16)
     max_gap_seconds: float | None = Field(default=None, ge=0.001, le=86_400, allow_inf_nan=False)
+    expectation: Literal["met", "not_met"] = "met"
+    fail_fast: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_fail_fast(self) -> "FieldSequenceObjective":
+        if self.fail_fast and self.expectation != "not_met":
+            raise ValueError("fail_fast is only valid when a field sequence is expected not to be met")
+        return self
 
 
 ExerciseObjective = Annotated[

@@ -2,13 +2,13 @@ import { registerNodeType } from "./registry.js?v=field-live-3";
 import { renderDeviceCard } from "./card.js?v=canvas-node-cards-20261013";
 
 const roles = [
-  ["hmi", "HMI", "HMI", "Lee valores de PLC S7 y Modbus configurados"],
-  ["scada", "SCADA", "SCADA", "Adquiere datos S7/Modbus, guarda tendencias y genera alarmas"],
-  ["gateway", "Gateway", "GW", "Nodo representativo; no enruta tráfico"],
-  ["firewall", "Política de consola", "FW", "Controla puertos de la API; no filtra la red"],
-  ["attacker-station", "Estación de participante", "PART", "Acceso de red opcional y limitado a su zona Purdue"],
-  ["engineering-station", "Estación de ingeniería", "ENG", "Host de ingeniería con acceso opcional a su zona Purdue"],
-  ["ethernet-switch", "Switch Ethernet", "SW", "Conmuta tráfico L2 en el bridge Docker interno de su zona"],
+  ["hmi", "HMI", "HMI", "Consulta señales S7/Modbus configuradas y permite operar salidas autorizadas."],
+  ["scada", "SCADA", "SCADA", "Consulta PLCs, conserva tendencias y evalúa reglas de alarma."],
+  ["gateway", "Gateway", "GW", "Elemento de topología para documentar una pasarela; no reenvía tráfico."],
+  ["firewall", "Política de consola", "FW", "Limita acciones de la API; no inspecciona ni filtra paquetes de red."],
+  ["attacker-station", "Estación de participante", "PART", "Host de laboratorio con acceso opcional y limitado a su zona Purdue."],
+  ["engineering-station", "Estación de ingeniería", "ENG", "Host de ingeniería con acceso opcional a los dispositivos de su zona."],
+  ["ethernet-switch", "Switch Ethernet", "SW", "Conmuta tráfico de capa 2 en la red Docker interna de su zona."],
 ];
 
 for (const [type, label, icon, summary] of roles) {
@@ -23,7 +23,7 @@ for (const [type, label, icon, summary] of roles) {
         config: type === "ethernet-switch"
           ? { role: "switch", summary, target_node_ids: "", alarm_source_node_ids: "", firewall_allow_tcp_ports: [], participant_access_enabled: false, engineering_access_enabled: false, switch_port_capacity: 24 }
           : type === "scada"
-          ? { target_node_ids: "", poll_interval_ms: 1000, history_capacity: 600, alarms: [] }
+          ? { target_node_ids: "", poll_interval_ms: 1000, history_capacity: 600, history_retention_days: 0, alarms: [] }
           : { role: type === "attacker-station" ? "attacker" : type === "engineering-station" ? "engineering" : type, summary, target_node_ids: "", alarm_source_node_ids: "", firewall_allow_tcp_ports: [], participant_access_enabled: false, engineering_access_enabled: false },
       };
     },

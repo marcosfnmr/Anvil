@@ -6,21 +6,33 @@ function escapeHtml(value) {
 
 const operators = ["eq", "ne", "gt", "gte", "lt", "lte"];
 const fieldProperties = {
-  tank: ["value", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm"],
-  analog_sensor: ["value", "fault"], digital_input: ["state", "fault"], alarm: ["state"],
-  valve: ["state", "flow", "fault"], motor: ["state", "flow", "fault"],
-  pump: ["state", "flow", "fault"],
-  proportional_valve: ["opening_pct", "flow", "fault"],
-  variable_speed_drive: ["speed_pct", "flow", "fault"],
+  tank: ["value", "pressure_kpa", "volume_liters", "inflow_lpm", "outflow_lpm", "temperature_c", "overflow_liters", "overflow_lpm"],
+  analog_sensor: ["value", "fault"], digital_input: ["state", "fault"], alarm: ["state", "fault"],
+  valve: ["state", "flow", "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "fault"],
+  motor: ["state", "flow", "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "fault"],
+  pump: ["state", "flow", "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "fault"],
+  heater: ["state", "heat_kw", "fault"],
+  proportional_valve: ["command", "opening_pct", "flow", "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "fault"],
+  variable_speed_drive: ["command", "speed_pct", "flow", "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa", "fault"],
+  pipe: ["flow", "process_in", "process_out", "pressure_kpa", "pressure_in_kpa", "pressure_drop_kpa"],
+  flow_splitter: ["process_in", "process_out_a", "process_out_b", "pressure_kpa"],
+  flow_mixer: ["process_in_a", "process_in_b", "flow", "pressure_kpa"],
+  reactor: ["process_in", "process_out", "concentration_mg_l"],
 };
 const isBooleanFieldProperty = (property) => property === "state" || property === "fault";
 const fieldPropertyLabels = {
   state: "Estado", fault: "Fallo activo", value: "Medida", speed_pct: "Velocidad (%)",
   opening_pct: "Apertura (%)", flow: "Caudal", pressure_kpa: "Presión (kPa)",
+  command: "Consigna (%)", pressure_in_kpa: "Presión de entrada (kPa)",
+  pressure_drop_kpa: "Pérdida de presión (kPa)", overflow_liters: "Rebose acumulado (L)",
+  overflow_lpm: "Rebose (L/min)", process_in: "Caudal de entrada (L/min)",
+  process_out: "Caudal de salida (L/min)", process_in_a: "Entrada A (L/min)",
+  process_in_b: "Entrada B (L/min)", process_out_a: "Rama A (L/min)",
+  process_out_b: "Rama B (L/min)", concentration_mg_l: "Concentración (mg/L)",
   volume_liters: "Volumen (L)", inflow_lpm: "Caudal de entrada (L/min)",
-  outflow_lpm: "Caudal de salida (L/min)",
+  outflow_lpm: "Caudal de salida (L/min)", temperature_c: "Temperatura (°C)", heat_kw: "Potencia térmica (kW)",
 };
-const fieldEventTypes = new Set(["tank", "analog_sensor", "digital_input", "alarm", "valve", "proportional_valve", "motor", "pump"]);
+const fieldEventTypes = new Set(["tank", "analog_sensor", "digital_input", "alarm", "valve", "proportional_valve", "motor", "pump", "heater"]);
 
 function numericValue(value) {
   const number = Number(value);
@@ -112,8 +124,8 @@ export class ExerciseEditor {
   }
 
   defaultFieldControl(field) {
-    if (["valve", "proportional_valve", "motor", "pump"].includes(field.type)) return { object_id: field.object_id, fault: false };
-    if (field.type === "analog_sensor") return { object_id: field.object_id, override: 0 };
+    if (["valve", "proportional_valve", "motor", "pump", "heater"].includes(field.type)) return { object_id: field.object_id, fault: false };
+    if (field.type === "analog_sensor") return { object_id: field.object_id, override: field.min_value ?? 0 };
     if (["digital_input", "alarm"].includes(field.type)) return { object_id: field.object_id, override: false };
     if (field.type === "tank") return { object_id: field.object_id, demand_flow_lpm: 0 };
     return { object_id: field.object_id, fault: false };
@@ -126,8 +138,8 @@ export class ExerciseEditor {
     const kind = point ? "point_value" : field ? "field_value" : "audit_event";
     this.objectives.push({
       objective_id: newId("objective"), description: "Condición de éxito", weight: 1, kind,
-      ...(kind === "point_value" ? { node_id: point.node_id, address: point.address, operator: "eq", value: point.data_type === "BOOL" ? true : 0, duration_seconds: 0 } : {}),
-      ...(kind === "field_value" ? { object_id: field.object_id, property: fieldProperties[field.type][0], operator: "eq", value: fieldProperties[field.type][0] === "state" ? true : 0, duration_seconds: 0 } : {}),
+      ...(kind === "point_value" ? { node_id: point.node_id, address: point.address, operator: "eq", value: point.data_type === "BOOL" ? true : 0, duration_seconds: 0, expectation: "met", fail_fast: false } : {}),
+      ...(kind === "field_value" ? { object_id: field.object_id, property: fieldProperties[field.type][0], operator: "eq", value: fieldProperties[field.type][0] === "state" ? true : 0, duration_seconds: 0, expectation: "met", fail_fast: false } : {}),
       ...(kind === "audit_event" ? { event_type: "operator.field_control" } : {}),
     });
     this.render();
@@ -273,7 +285,7 @@ export class ExerciseEditor {
     }
     if (key === "action" && item.kind === "modbus_interception") {
       item.action = control.value;
-      if (item.action === "clear") delete item.rules;
+      if (item.action === "clear") { delete item.rules; delete item.duration_seconds; }
       else {
         const route = this.modbusInspectionRoutes().find((entry) => entry.route_id === item.route_id);
         const functionCode = item.rules?.[0]?.function_code ?? 3;
@@ -293,15 +305,16 @@ export class ExerciseEditor {
       const field = this.fields.find((entry) => entry.object_id === control.value);
       Object.assign(item, { object_id: control.value });
       delete item.fault; delete item.override; delete item.demand_flow_lpm;
-      if (["valve", "proportional_valve", "motor", "pump"].includes(field?.type)) item.fault = false;
-      else if (["analog_sensor", "digital_input", "alarm"].includes(field?.type)) item.override = field?.type === "analog_sensor" ? 0 : false;
-      else if (field?.type === "tank") item.demand_flow_lpm = 0;
+      Object.assign(item, this.defaultFieldControl(field || { object_id: control.value, type: "" }));
       return;
     }
     if (key === "control") {
       delete item.fault; delete item.override; delete item.demand_flow_lpm;
       if (control.value === "fault") item.fault = false;
-      if (control.value === "override") item.override = false;
+      if (control.value === "override") {
+        const field = this.fields.find((entry) => entry.object_id === item.object_id);
+        item.override = field?.type === "analog_sensor" ? field.min_value ?? 0 : false;
+      }
       if (control.value === "demand_flow_lpm") item.demand_flow_lpm = 0;
       return;
     }
@@ -312,12 +325,20 @@ export class ExerciseEditor {
       return;
     }
     if (key === "at_seconds") item.at_seconds = Math.max(0, Math.min(86400, Math.trunc(numericValue(control.value))));
+    else if (key === "duration_seconds" && ["modbus_interception", "network_route"].includes(item.kind)) {
+      const duration = control.value.trim();
+      if (!duration) delete item.duration_seconds;
+      else item.duration_seconds = Math.max(1, Math.min(86400, Math.trunc(numericValue(duration))));
+    }
     else if (key === "node_id") item.node_id = control.value;
     else if (key === "route_id") {
       if (control.value) item.route_id = control.value;
       else delete item.route_id;
     }
-    else if (key === "action") item.action = control.value;
+    else if (key === "action") {
+      item.action = control.value;
+      if (item.kind === "network_route" && item.action === "restore") delete item.duration_seconds;
+    }
     else if (key === "replacement_value" && item.kind === "modbus_interception" && item.rules?.[0]) {
       const isCoil = [1, 2, 5, 15].includes(item.rules[0].function_code);
       item.rules[0].replacement_value = isCoil ? Number(typedValue(control.value, true))
@@ -414,23 +435,23 @@ export class ExerciseEditor {
       if (control.value === "point_value") {
         const point = this.points[0];
         replaceObjective({ kind: control.value,
-          node_id: point?.node_id || "", address: point?.address || "", operator: "eq", value: point?.data_type === "BOOL" ? true : 0, duration_seconds: 0 });
+          node_id: point?.node_id || "", address: point?.address || "", operator: "eq", value: point?.data_type === "BOOL" ? true : 0, duration_seconds: 0, expectation: "met", fail_fast: false });
       } else if (control.value === "field_value") {
         const field = this.fields.find((entry) => (fieldProperties[entry.type] || []).length);
         const property = field ? fieldProperties[field.type][0] : "value";
         replaceObjective({ kind: control.value,
-          object_id: field?.object_id || "", property, operator: "eq", value: isBooleanFieldProperty(property), duration_seconds: 0 });
+          object_id: field?.object_id || "", property, operator: "eq", value: isBooleanFieldProperty(property), duration_seconds: 0, expectation: "met", fail_fast: false });
       } else if (control.value === "field_trend") {
         const numeric = this.fields.find((entry) => (fieldProperties[entry.type] || []).some((property) => !isBooleanFieldProperty(property)));
         const property = (fieldProperties[numeric?.type] || []).find((value) => !isBooleanFieldProperty(value)) || "value";
         replaceObjective({ kind: control.value,
-          object_id: numeric?.object_id || "", property, direction: "rising", window_seconds: 10, minimum_delta: 0 });
+          object_id: numeric?.object_id || "", property, direction: "rising", window_seconds: 10, minimum_delta: 0, expectation: "met", fail_fast: false });
       } else if (control.value === "field_sequence") {
         const field = this.fields.find((entry) => (fieldProperties[entry.type] || []).length);
         const property = fieldProperties[field?.type]?.[0] || "value";
         const step = { object_id: field?.object_id || "", property, operator: "eq", value: isBooleanFieldProperty(property) };
         replaceObjective({ kind: control.value,
-          steps: [{ ...step }, { ...step }], max_gap_seconds: null });
+          steps: [{ ...step }, { ...step }], max_gap_seconds: null, expectation: "met", fail_fast: false });
       } else if (control.value === "protocol_write_policy") {
         const target = this.protocolPolicyTargets()[0];
         replaceObjective({ kind: control.value,
@@ -455,7 +476,8 @@ export class ExerciseEditor {
     }
     if (key === "expectation") {
       item.expectation = control.value;
-      if (control.value !== "absent") item.fail_fast = false;
+      const forbiddenExpectation = item.kind === "audit_event" ? "absent" : "not_met";
+      if (control.value !== forbiddenExpectation) item.fail_fast = false;
       return;
     }
     if (key === "target" && item.kind === "field_value") {
@@ -567,15 +589,15 @@ export class ExerciseEditor {
         : changesWrite
         ? `El gateway sustituye el valor en la petición FC${functionCode} antes de que llegue al servidor; puede modificar el proceso conectado. El cliente recibe la confirmación del servidor.`
         : "El servidor conserva su valor y el cliente observa una respuesta sustituida.";
-      controls = `<label>Ruta participante → Modbus TCP<select data-exercise-event-index="${index}" data-exercise-event-field="route_id">${options(routes.map((entry) => [entry.route_id, `${entry.source_node_id} → ${entry.target_node_id} · TCP/${entry.tcp_port}`]), item.route_id, "Sin ruta Modbus TCP inspeccionable")}</select></label><label>Acción<select data-exercise-event-index="${index}" data-exercise-event-field="action">${options(actionOptions, item.action)}</select></label>${item.action === "set" ? `<label>Función Modbus<select data-exercise-event-index="${index}" data-exercise-event-field="interception_function">${options(functionOptions, String(functionCode))}</select></label>${functionCode === 23 ? `<label>Parte de FC23<select data-exercise-event-index="${index}" data-exercise-event-field="interception_phase">${options([["read", "Respuesta de lectura"], ["write", "Petición de escritura"]], phase)}</select></label>` : ""}<label>Punto objetivo<select data-exercise-event-index="${index}" data-exercise-event-field="interception_target">${options(registerOptions, selectedAddress, "La ruta no tiene puntos compatibles con esta función")}</select></label>${valueControl(coilWrite || coilRead ? Boolean(rule?.replacement_value) : rule?.replacement_value ?? 0, coilWrite || coilRead, changesWrite ? (coilWrite ? "Estado de coil que recibirá el servidor" : "Valor UINT16 que escribirá el servidor") : coilRead ? "Estado booleano observado por el cliente" : "Valor UINT16 observado por el cliente", `data-exercise-event-index="${index}" data-exercise-event-field="replacement_value" ${coilWrite || coilRead ? "data-value-type=boolean" : "min=\"0\" max=\"65535\" step=\"1\""} required`)}<p>${readWriteExplanation} Añade un evento «Retirar sustituciones» para esta ruta en un segundo posterior. Cancelar o terminar el ejercicio también limpia la regla.</p>` : `<p>Retira las sustituciones activas de esta ruta.</p>`}`;
+      controls = `<label>Ruta participante → Modbus TCP<select data-exercise-event-index="${index}" data-exercise-event-field="route_id">${options(routes.map((entry) => [entry.route_id, `${entry.source_node_id} → ${entry.target_node_id} · TCP/${entry.tcp_port}`]), item.route_id, "Sin ruta Modbus TCP inspeccionable")}</select></label><label>Acción<select data-exercise-event-index="${index}" data-exercise-event-field="action">${options(actionOptions, item.action)}</select></label>${item.action === "set" ? `<label>Función Modbus<select data-exercise-event-index="${index}" data-exercise-event-field="interception_function">${options(functionOptions, String(functionCode))}</select></label>${functionCode === 23 ? `<label>Parte de FC23<select data-exercise-event-index="${index}" data-exercise-event-field="interception_phase">${options([["read", "Respuesta de lectura"], ["write", "Petición de escritura"]], phase)}</select></label>` : ""}<label>Punto objetivo<select data-exercise-event-index="${index}" data-exercise-event-field="interception_target">${options(registerOptions, selectedAddress, "La ruta no tiene puntos compatibles con esta función")}</select></label>${valueControl(coilWrite || coilRead ? Boolean(rule?.replacement_value) : rule?.replacement_value ?? 0, coilWrite || coilRead, changesWrite ? (coilWrite ? "Estado de coil que recibirá el servidor" : "Valor UINT16 que escribirá el servidor") : coilRead ? "Estado booleano observado por el cliente" : "Valor UINT16 observado por el cliente", `data-exercise-event-index="${index}" data-exercise-event-field="replacement_value" ${coilWrite || coilRead ? "data-value-type=boolean" : "min=\"0\" max=\"65535\" step=\"1\""} required`)}<label>Duración automática (segundos, opcional)<input type="number" min="1" max="86400" step="1" value="${escapeHtml(item.duration_seconds ?? "")}" placeholder="Usar evento de retirada" data-exercise-event-index="${index}" data-exercise-event-field="duration_seconds"></label><p>${readWriteExplanation} Con duración, el motor retira las reglas automáticamente según el reloj del ejercicio, también después de pausas o reinicios. Sin duración, añade un evento «Retirar sustituciones». Cancelar o terminar también limpia la regla.</p>` : `<p>Retira las sustituciones activas de esta ruta.</p>`}`;
     } else if (item.kind === "node_lifecycle") {
       controls = `<label>Dispositivo<select data-exercise-event-index="${index}" data-exercise-event-field="node_id">${options(this.devices.map((device) => [device.node_id, device.name]), item.node_id)}</select></label><label>Acción<select data-exercise-event-index="${index}" data-exercise-event-field="action">${options([["start", "Iniciar"], ["stop", "Detener"], ["restart", "Reiniciar"]], item.action)}</select></label>`;
     } else if (item.kind === "network_route") {
       const deviceNames = new Map(this.devices.map((device) => [device.node_id, device.name]));
-      controls = `<label>Ruta declarada<select data-exercise-event-index="${index}" data-exercise-event-field="route_id">${options(this.routes.map((route) => [route.route_id, `${deviceNames.get(route.source_node_id) || route.source_node_id} → ${deviceNames.get(route.target_node_id) || route.target_node_id} · ${route.protocol.toUpperCase()}`]), item.route_id)}</select></label><label>Acción<select data-exercise-event-index="${index}" data-exercise-event-field="action">${options([["interrupt", "Interrumpir comunicación"], ["restore", "Restaurar comunicación"]], item.action)}</select></label>`;
+      controls = `<label>Ruta declarada<select data-exercise-event-index="${index}" data-exercise-event-field="route_id">${options(this.routes.map((route) => [route.route_id, `${deviceNames.get(route.source_node_id) || route.source_node_id} → ${deviceNames.get(route.target_node_id) || route.target_node_id} · ${route.protocol.toUpperCase()}`]), item.route_id)}</select></label><label>Acción<select data-exercise-event-index="${index}" data-exercise-event-field="action">${options([["interrupt", "Interrumpir comunicación"], ["restore", "Restaurar comunicación"]], item.action)}</select></label>${item.action === "interrupt" ? `<label>Duración automática (segundos, opcional)<input type="number" min="1" max="86400" step="1" value="${escapeHtml(item.duration_seconds ?? "")}" placeholder="Usar evento de restauración" data-exercise-event-index="${index}" data-exercise-event-field="duration_seconds"></label><p>La ruta se restablece al vencer el reloj activo del ejercicio; las pausas no consumen duración.</p>` : `<p>Restablece una ruta interrumpida.</p>`}`;
     } else {
       const field = this.fields.find((entry) => entry.object_id === item.object_id);
-      const controlsForType = field?.type === "tank" ? [["demand_flow_lpm", "Cambiar demanda (L/min)"]] : ["valve", "proportional_valve", "motor", "pump"].includes(field?.type) ? [["fault", "Inyectar fallo"]] : [["override", "Forzar lectura"]];
+      const controlsForType = field?.type === "tank" ? [["demand_flow_lpm", "Cambiar demanda (L/min)"]] : ["valve", "proportional_valve", "motor", "pump", "heater"].includes(field?.type) ? [["fault", "Inyectar fallo"]] : ["analog_sensor", "digital_input", "alarm"].includes(field?.type) ? [["fault", "Inyectar fallo"], ["override", "Forzar lectura"]] : [["override", "Forzar lectura"]];
       const control = item.fault !== undefined ? "fault" : item.demand_flow_lpm !== undefined ? "demand_flow_lpm" : "override";
       const value = control === "fault" ? item.fault : control === "demand_flow_lpm" ? item.demand_flow_lpm : item.override;
       const bounds = field?.type === "analog_sensor" ? `min="${field.min_value}" max="${field.max_value}"` : control === "demand_flow_lpm" ? 'min="0"' : "";
@@ -600,17 +622,17 @@ export class ExerciseEditor {
       const selected = `${item.node_id}\u001f${item.address}`;
       const bool = point?.data_type === "BOOL";
       const range = point ? `min="${point.min_value ?? 0}" max="${point.max_value ?? (point.data_type === "REAL" ? 3.4e38 : 65535)}"` : "";
-      controls = `<label>Señal<select data-exercise-objective-index="${index}" data-exercise-objective-field="target">${options(this.points.map((p) => [`${p.node_id}\u001f${p.address}`, `${p.device_name} · ${p.component_name} (${p.address})`]), selected)}</select></label><label>Condición<select data-exercise-objective-index="${index}" data-exercise-objective-field="operator">${options((bool ? operators.slice(0, 2) : operators).map((op) => [op, ({eq:"Igual a",ne:"Distinto de",gt:"Mayor que",gte:"Mayor o igual",lt:"Menor que",lte:"Menor o igual"})[op]]), item.operator)}</select></label>${valueControl(item.value, bool, "Valor esperado", `data-exercise-objective-index="${index}" data-exercise-objective-field="value" ${bool ? "" : `step=any ${range}`}`)}<label>Debe mantenerse (segundos)<input type="number" min="0" max="86400" step="any" value="${item.duration_seconds ?? 0}" data-exercise-objective-index="${index}" data-exercise-objective-field="duration_seconds"></label>`;
+      controls = `<label>Señal<select data-exercise-objective-index="${index}" data-exercise-objective-field="target">${options(this.points.map((p) => [`${p.node_id}\u001f${p.address}`, `${p.device_name} · ${p.component_name} (${p.address})`]), selected)}</select></label><label>Condición<select data-exercise-objective-index="${index}" data-exercise-objective-field="operator">${options((bool ? operators.slice(0, 2) : operators).map((op) => [op, ({eq:"Igual a",ne:"Distinto de",gt:"Mayor que",gte:"Mayor o igual",lt:"Menor que",lte:"Menor o igual"})[op]]), item.operator)}</select></label>${valueControl(item.value, bool, "Valor esperado", `data-exercise-objective-index="${index}" data-exercise-objective-field="value" ${bool ? "" : `step=any ${range}`}`)}<label>Resultado esperado<select data-exercise-objective-index="${index}" data-exercise-objective-field="expectation">${options([["met", "La condición debe cumplirse"], ["not_met", "La condición debe evitarse"]], item.expectation || "met")}</select></label><label class="check-field"><input type="checkbox" data-exercise-objective-index="${index}" data-exercise-objective-field="fail_fast" ${item.fail_fast ? "checked" : ""} ${item.expectation === "not_met" ? "" : "disabled"}>Finalizar si se alcanza el umbral</label><label>Debe mantenerse (segundos)<input type="number" min="0" max="86400" step="any" value="${item.duration_seconds ?? 0}" data-exercise-objective-index="${index}" data-exercise-objective-field="duration_seconds"></label>`;
     } else if (item.kind === "field_value") {
       const field = this.fields.find((entry) => entry.object_id === item.object_id);
       const props = fieldProperties[field?.type] || [];
       const bool = isBooleanFieldProperty(item.property);
-      controls = `<label>Objeto de campo<select data-exercise-objective-index="${index}" data-exercise-objective-field="target">${options(this.fields.filter((object) => (fieldProperties[object.type] || []).length).map((object) => [object.object_id, object.name]), item.object_id)}</select></label><label>Propiedad<select data-exercise-objective-index="${index}" data-exercise-objective-field="property">${options(props.map((prop) => [prop, fieldPropertyLabels[prop] || prop]), item.property)}</select></label><label>Condición<select data-exercise-objective-index="${index}" data-exercise-objective-field="operator">${options((bool ? ["eq", "ne"] : operators).map((op) => [op, op]), item.operator)}</select></label>${valueControl(item.value, bool, "Valor esperado", `data-exercise-objective-index="${index}" data-exercise-objective-field="value"`)}<label>Debe mantenerse (segundos)<input type="number" min="0" max="86400" step="any" value="${item.duration_seconds ?? 0}" data-exercise-objective-index="${index}" data-exercise-objective-field="duration_seconds"></label>`;
+      controls = `<label>Objeto de campo<select data-exercise-objective-index="${index}" data-exercise-objective-field="target">${options(this.fields.filter((object) => (fieldProperties[object.type] || []).length).map((object) => [object.object_id, object.name]), item.object_id)}</select></label><label>Propiedad<select data-exercise-objective-index="${index}" data-exercise-objective-field="property">${options(props.map((prop) => [prop, fieldPropertyLabels[prop] || prop]), item.property)}</select></label><label>Condición<select data-exercise-objective-index="${index}" data-exercise-objective-field="operator">${options((bool ? ["eq", "ne"] : operators).map((op) => [op, op]), item.operator)}</select></label>${valueControl(item.value, bool, "Valor esperado", `data-exercise-objective-index="${index}" data-exercise-objective-field="value"`)}<label>Resultado esperado<select data-exercise-objective-index="${index}" data-exercise-objective-field="expectation">${options([["met", "La condición debe cumplirse"], ["not_met", "La condición debe evitarse"]], item.expectation || "met")}</select></label><label class="check-field"><input type="checkbox" data-exercise-objective-index="${index}" data-exercise-objective-field="fail_fast" ${item.fail_fast ? "checked" : ""} ${item.expectation === "not_met" ? "" : "disabled"}>Finalizar si se alcanza el umbral</label><label>Debe mantenerse (segundos)<input type="number" min="0" max="86400" step="any" value="${item.duration_seconds ?? 0}" data-exercise-objective-index="${index}" data-exercise-objective-field="duration_seconds"></label>`;
     } else if (item.kind === "field_trend") {
       const numericFields = this.fields.filter((object) => (fieldProperties[object.type] || []).some((property) => !isBooleanFieldProperty(property)));
       const field = this.fields.find((entry) => entry.object_id === item.object_id);
       const props = (fieldProperties[field?.type] || []).filter((property) => !isBooleanFieldProperty(property));
-      controls = `<label>Objeto de campo<select data-exercise-objective-index="${index}" data-exercise-objective-field="target">${options(numericFields.map((object) => [object.object_id, object.name]), item.object_id)}</select></label><label>Propiedad<select data-exercise-objective-index="${index}" data-exercise-objective-field="property">${options(props.map((prop) => [prop, fieldPropertyLabels[prop] || prop]), item.property)}</select></label><label>Tendencia<select data-exercise-objective-index="${index}" data-exercise-objective-field="direction">${options([["rising", "Sube"], ["falling", "Baja"], ["stable", "Se mantiene"]], item.direction)}</select></label><label>Ventana de muestreo (2–300 s)<input type="number" min="2" max="300" step="1" value="${item.window_seconds}" data-exercise-objective-index="${index}" data-exercise-objective-field="window_seconds"></label><label>Cambio mínimo en la ventana<input type="number" min="0" step="any" value="${item.minimum_delta ?? 0}" data-exercise-objective-index="${index}" data-exercise-objective-field="minimum_delta"></label><p>Se compara el primer y el último valor válido muestreado. Requiere cubrir casi toda la ventana.</p>`;
+      controls = `<label>Objeto de campo<select data-exercise-objective-index="${index}" data-exercise-objective-field="target">${options(numericFields.map((object) => [object.object_id, object.name]), item.object_id)}</select></label><label>Propiedad<select data-exercise-objective-index="${index}" data-exercise-objective-field="property">${options(props.map((prop) => [prop, fieldPropertyLabels[prop] || prop]), item.property)}</select></label><label>Tendencia<select data-exercise-objective-index="${index}" data-exercise-objective-field="direction">${options([["rising", "Sube"], ["falling", "Baja"], ["stable", "Se mantiene"]], item.direction)}</select></label><label>Ventana de muestreo (2–300 s)<input type="number" min="2" max="300" step="1" value="${item.window_seconds}" data-exercise-objective-index="${index}" data-exercise-objective-field="window_seconds"></label><label>Cambio mínimo en la ventana<input type="number" min="0" step="any" value="${item.minimum_delta ?? 0}" data-exercise-objective-index="${index}" data-exercise-objective-field="minimum_delta"></label><label>Resultado esperado<select data-exercise-objective-index="${index}" data-exercise-objective-field="expectation">${options([["met", "La tendencia debe ocurrir"], ["not_met", "La tendencia debe evitarse"]], item.expectation || "met")}</select></label><label class="check-field"><input type="checkbox" data-exercise-objective-index="${index}" data-exercise-objective-field="fail_fast" ${item.fail_fast ? "checked" : ""} ${item.expectation === "not_met" ? "" : "disabled"}>Finalizar si aparece esta tendencia</label><p>Se compara el primer y el último valor válido muestreado. Requiere cubrir casi toda la ventana.</p>`;
     } else if (item.kind === "field_sequence") {
       const availableFields = this.fields.filter((field) => (fieldProperties[field.type] || []).length);
       const stepRows = (item.steps || []).map((step, stepIndex) => {
@@ -620,7 +642,7 @@ export class ExerciseEditor {
         const stepOperators = boolean ? ["eq", "ne"] : operators;
         return `<article class="exercise-sequence-step"><strong>Paso ${stepIndex + 1}</strong><label>Objeto<select data-exercise-objective-index="${index}" data-exercise-sequence-step-index="${stepIndex}" data-exercise-sequence-step-field="target">${options(availableFields.map((entry) => [entry.object_id, entry.name]), step.object_id)}</select></label><label>Propiedad<select data-exercise-objective-index="${index}" data-exercise-sequence-step-index="${stepIndex}" data-exercise-sequence-step-field="property">${options(properties.map((property) => [property, fieldPropertyLabels[property] || property]), step.property)}</select></label><label>Condición<select data-exercise-objective-index="${index}" data-exercise-sequence-step-index="${stepIndex}" data-exercise-sequence-step-field="operator">${options(stepOperators.map((operator) => [operator, operator]), step.operator)}</select></label>${valueControl(step.value, boolean, "Valor esperado", `data-exercise-objective-index="${index}" data-exercise-sequence-step-index="${stepIndex}" data-exercise-sequence-step-field="value"`)}${item.steps.length > 2 ? `<button class="tiny-button" type="button" data-exercise-remove-step="${index}:${stepIndex}">Quitar paso</button>` : ""}</article>`;
       }).join("");
-      controls = `<div class="exercise-sequence-steps">${stepRows}</div><button class="tiny-button" type="button" data-exercise-add-step="${index}" ${item.steps.length >= 16 ? "disabled" : ""}>Añadir paso</button><label>Tiempo máximo entre pasos (segundos, opcional)<input type="number" min="0.001" max="86400" step="any" value="${item.max_gap_seconds ?? ""}" data-exercise-objective-index="${index}" data-exercise-sequence-step-field="max_gap_seconds"></label><p>Se cumple en orden: cada condición debe observarse en una muestra posterior. Si vence el intervalo, la secuencia empieza de nuevo.</p>`;
+      controls = `<div class="exercise-sequence-steps">${stepRows}</div><button class="tiny-button" type="button" data-exercise-add-step="${index}" ${item.steps.length >= 16 ? "disabled" : ""}>Añadir paso</button><label>Tiempo máximo entre pasos (segundos, opcional)<input type="number" min="0.001" max="86400" step="any" value="${item.max_gap_seconds ?? ""}" data-exercise-objective-index="${index}" data-exercise-sequence-step-field="max_gap_seconds"></label><label>Resultado esperado<select data-exercise-objective-index="${index}" data-exercise-objective-field="expectation">${options([["met", "La secuencia debe ocurrir"], ["not_met", "La secuencia debe evitarse"]], item.expectation || "met")}</select></label><label class="check-field"><input type="checkbox" data-exercise-objective-index="${index}" data-exercise-objective-field="fail_fast" ${item.fail_fast ? "checked" : ""} ${item.expectation === "not_met" ? "" : "disabled"}>Finalizar si se completa la secuencia</label><p>Se cumple en orden: cada condición debe observarse en una muestra posterior. Si vence el intervalo, la secuencia empieza de nuevo.</p>`;
     } else if (item.kind === "protocol_write_policy") {
       const targets = this.protocolPolicyTargets();
       const selected = `${item.target_node_id}\u001f${item.protocol}`;

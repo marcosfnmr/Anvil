@@ -1,15 +1,17 @@
 import json
 import ast
 import hashlib
+import io
 import sys
 import unittest
+from email.message import Message
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from proxy import CAPTURE_IMAGE, DockerGate, Handler, RUNTIME_EXEC_POLICY
+from proxy import CAPTURE_IMAGE, DockerGate, Handler, RUNTIME_EXEC_POLICY, _filter_owned_volume_response
 
 
 SCENARIO = "12345678-1234-4234-8234-123456789abc"
@@ -31,6 +33,16 @@ class RuntimeOperationPolicyTests(unittest.TestCase):
                 "anvil.node_id": "test", "anvil.device_type": rule["device_type"],
             }}}
             args = ["python", "-c", script] + ["snapshot"] * (rule["argc"] - 3)
+            if rule["constant"] == "_NETWORK_ROUTE_PROBE_SCRIPT":
+                args = ["python", "-c", script, "field-http", "172.20.0.2", "8000", "{}"]
+            elif rule["constant"] == "_FIELD_BINDING_PROBE_SCRIPT":
+                args = ["python", "-c", script, '[{"address":"I0.0","field_id":"sensor","field_port":"value"}]']
+            elif rule["constant"] == "_FIELD_QUALITY_SCRIPT":
+                args = ["python", "-c", script, '["DB1.DBD0"]']
+                config_key = "PLC_CONFIG" if rule["device_type"] == "plc-s7" else "MODBUS_CONFIG"
+                container["Config"]["Env"] = [config_key + "=" + json.dumps({
+                    "field_bridge": {"bindings": [{"address": "DB1.DBD0", "direction": "input"}]},
+                })]
             config = {"Cmd": args}
             self.assertTrue(gate._runtime_operations_exec_valid(container, config))
             self.assertFalse(gate._runtime_operations_exec_valid(container, {**config, "Env": ["PYTHONPATH=/tmp"]}))
@@ -40,6 +52,53 @@ class RuntimeOperationPolicyTests(unittest.TestCase):
             self.assertFalse(gate._runtime_operations_exec_valid(container, {"Cmd": ["python", "-c", "print('arbitrary')"]}))
             args[2] += "\nprint('changed')"
             self.assertFalse(gate._runtime_operations_exec_valid(container, {"Cmd": args}))
+
+    def test_field_quality_exec_is_limited_to_declared_input_addresses(self):
+        gate = DockerGate(images={"anvil/runtime:test"})
+        rule = next(rule for rule in RUNTIME_EXEC_POLICY if rule["constant"] == "_FIELD_QUALITY_SCRIPT"
+                    and rule["device_type"] == "plc-s7")
+        source = Path(__file__).resolve().parents[2] / "backend/services" / rule["source"]
+        tree = ast.parse(source.read_text())
+        script = next(ast.literal_eval(node.value) for node in ast.walk(tree)
+                      if isinstance(node, ast.Assign) and any(
+                          isinstance(target, ast.Name) and target.id == rule["constant"]
+                          for target in node.targets))
+        inspected = {"Config": {"Image": "anvil/runtime:test", "User": "65534:65534", "Labels": {
+            "anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+            "anvil.node_id": "plc", "anvil.device_type": "plc-s7",
+        }, "Env": ["PLC_CONFIG=" + json.dumps({"field_bridge": {"bindings": [
+            {"address": "DB1.DBD0", "direction": "input"},
+            {"address": "DB1.DBX2.0", "direction": "output"},
+        ]}})]}}
+        def allowed(addresses):
+            return gate._runtime_operations_exec_valid(inspected, {"Cmd": [
+                "python", "-c", script, json.dumps(addresses),
+            ]})
+        self.assertTrue(allowed(["DB1.DBD0"]))
+        self.assertFalse(allowed(["DB1.DBX2.0"]))
+        self.assertFalse(allowed(["DB1.DBD0", "DB1.DBD0"]))
+        self.assertFalse(allowed(["DB1.DBD0", "unconfigured"]))
+
+    def test_network_probe_arguments_are_private_and_bounded(self):
+        gate = DockerGate(images={"anvil/runtime:test"})
+        rule = next(rule for rule in RUNTIME_EXEC_POLICY if rule["constant"] == "_NETWORK_ROUTE_PROBE_SCRIPT")
+        source = Path(__file__).resolve().parents[2] / "backend/services/docker_manager.py"
+        tree = ast.parse(source.read_text())
+        script = next(ast.literal_eval(node.value) for node in ast.walk(tree)
+                      if isinstance(node, ast.Assign) and any(
+                          isinstance(target, ast.Name) and target.id == rule["constant"]
+                          for target in node.targets))
+        inspected = {"Config": {"Image": "anvil/runtime:test", "User": "65534:65534", "Labels": {
+            "anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+            "anvil.node_id": "plc", "anvil.device_type": "plc-s7",
+        }}}
+        base = ["python", "-c", script, "field-http", "172.20.0.2", "8000", "{}"]
+        self.assertTrue(gate._runtime_operations_exec_valid(inspected, {"Cmd": base}))
+        for invalid in ([*base[:4], "8.8.8.8", *base[5:]], [*base[:5], "70000", base[6]],
+                        [*base[:3], "exec", *base[4:]],
+                        [*base[:3], "modbus-tcp", *base[4:]],
+                        [*base[:6], '{"rack": 99}']):
+            self.assertFalse(gate._runtime_operations_exec_valid(inspected, {"Cmd": invalid}))
 
 
 def container_config(image="anvil/plc-s7:test", **host_changes):
@@ -57,6 +116,8 @@ def container_config(image="anvil/plc-s7:test", **host_changes):
     protocol_type = ("plc-s7" if image == "anvil/plc-s7:test" else
                      "modbus-tcp" if image == "anvil/modbus-tcp:test" else None)
     if protocol_type:
+        if protocol_type == "modbus-tcp":
+            host["Memory"] = 100663296
         host["LogConfig"] = {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}}
         node_id = "plc-1"
         volume_name = (f"anvil-protocol-audit-{SCENARIO}-"
@@ -94,6 +155,35 @@ class DockerGateTests(unittest.TestCase):
         raw = json.dumps(body).encode() if body is not None else b""
         return self.gate.authorize(method, path, query, raw, inspect)
 
+    def test_http_handler_rejects_ambiguous_or_malformed_request_framing(self):
+        cases = (
+            ([('Transfer-Encoding', 'chunked')], b"", 400, b"unsupported or ambiguous request framing"),
+            ([('Content-Length', '1'), ('Content-Length', '1')], b"x", 400, b"unsupported or ambiguous request framing"),
+            ([('Content-Length', '-1')], b"", 400, b"invalid Content-Length"),
+            ([('Content-Length', '1.0')], b"", 400, b"invalid Content-Length"),
+            ([('Content-Length', '9' * 5000)], b"", 413, b"request body is too large"),
+        )
+        for headers, body, expected_status, expected_body in cases:
+            with self.subTest(headers=headers):
+                handler = Handler.__new__(Handler)
+                handler.command = "POST"
+                handler.path = "/v1.45/containers/create"
+                handler.headers = Message()
+                for name, value in headers:
+                    handler.headers.add_header(name, value)
+                handler.rfile = io.BytesIO(body)
+                handler.wfile = io.BytesIO()
+                responses = []
+                handler.send_response = lambda status, *_args: responses.append(status)
+                handler.send_header = lambda *_args: None
+                handler.end_headers = lambda: None
+                handler._upstream = lambda *_args, **_kwargs: self.fail("invalid framing reached Docker")
+
+                handler._handle()
+
+                self.assertEqual(responses, [expected_status])
+                self.assertIn(expected_body, handler.wfile.getvalue())
+
     def test_unlisted_docker_api_mutations_are_denied_by_default(self):
         denied = [
             ("GET", "/info"),
@@ -128,9 +218,81 @@ class DockerGateTests(unittest.TestCase):
         self.assertFalse(self.auth("DELETE", "/volumes/anvil-data", inspect=inspect)[0])
         self.assertFalse(self.auth("DELETE", f"/volumes/{volume_name}", query="force=true", inspect=inspect)[0])
 
+    def test_volume_listing_exposes_only_exactly_owned_anvil_data_volumes(self):
+        node = "plc-1"
+        purposes = (
+            ("plc-retention", "anvil-retain"),
+            ("scada-history", "anvil-scada-history"),
+            ("protocol-audit", "anvil-protocol-audit"),
+            ("field-quality", "anvil-field-quality"),
+        )
+        volumes = []
+        for purpose, prefix in purposes:
+            name = f"{prefix}-{SCENARIO}-{hashlib.sha256(node.encode()).hexdigest()[:16]}"
+            labels = {"anvil.managed": "true", "anvil.purpose": purpose,
+                      "anvil.scenario_id": SCENARIO, "anvil.node_id": node,
+                      "anvil.volume_name": name}
+            volumes.append({"Name": name, "Labels": labels, "Mountpoint": f"/var/lib/docker/volumes/{name}"})
+        volumes.extend([
+            {"Name": "anvil-unrelated", "Labels": {"anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+                                                        "anvil.node_id": node, "anvil.volume_name": "anvil-unrelated",
+                                                        "anvil.purpose": "user-data"}},
+            {"Name": volumes[0]["Name"], "Labels": {**volumes[0]["Labels"], "anvil.volume_name": "another-name"}},
+            {"Name": "foreign-data", "Labels": {"owner": "another-service"}},
+            None,
+        ])
+
+        filtered = json.loads(_filter_owned_volume_response(json.dumps({"Volumes": volumes, "Warnings": []}).encode()))
+
+        self.assertEqual([item["Name"] for item in filtered["Volumes"]], [item["Name"] for item in volumes[:4]])
+        self.assertEqual(filtered["Warnings"], [])
+        self.assertEqual(json.loads(_filter_owned_volume_response(b"not json")), {"Volumes": [], "Warnings": []})
+
+    def test_volume_list_handler_filters_the_daemon_response(self):
+        node = "plc-1"
+        name = f"anvil-protocol-audit-{SCENARIO}-{hashlib.sha256(node.encode()).hexdigest()[:16]}"
+        owned_labels = {"anvil.managed": "true", "anvil.purpose": "protocol-audit",
+                        "anvil.scenario_id": SCENARIO, "anvil.node_id": node,
+                        "anvil.volume_name": name}
+        response_payload = json.dumps({"Volumes": [
+            {"Name": name, "Labels": owned_labels},
+            {"Name": "foreign-volume", "Labels": {"owner": "other"}},
+        ], "Warnings": []}).encode()
+
+        class UpstreamResponse:
+            status = 200
+            reason = "OK"
+
+            def read(self):
+                return response_payload
+
+            def getheaders(self):
+                return []
+
+            def close(self):
+                pass
+
+        handler = Handler.__new__(Handler)
+        handler.command = "GET"
+        handler.path = "/v1.45/volumes?" + urlencode({"filters": json.dumps({"label": ["anvil.managed=true"]})})
+        handler.headers = Message()
+        handler.rfile = io.BytesIO()
+        handler.wfile = io.BytesIO()
+        handler.server = SimpleNamespace()
+        handler.gate = DockerGate()
+        handler._upstream = lambda *_args, **_kwargs: UpstreamResponse()
+        handler.send_response = lambda *_args, **_kwargs: None
+        handler.send_header = lambda *_args, **_kwargs: None
+        handler.end_headers = lambda *_args, **_kwargs: None
+
+        handler._handle()
+
+        result = json.loads(handler.wfile.getvalue())
+        self.assertEqual([volume["Name"] for volume in result["Volumes"]], [name])
+
     def test_missing_managed_volume_can_return_docker_not_found(self):
         missing = lambda _kind, _name: None
-        for purpose in ("retain", "scada-history", "protocol-audit"):
+        for purpose in ("retain", "scada-history", "protocol-audit", "field-quality"):
             name = f"anvil-{purpose}-{SCENARIO}-{'a' * 16}"
             self.assertTrue(self.auth("GET", f"/volumes/{name}", inspect=missing)[0])
             self.assertFalse(self.auth("DELETE", f"/volumes/{name}", inspect=missing)[0])
@@ -165,6 +327,42 @@ class DockerGateTests(unittest.TestCase):
         config["HostConfig"]["Mounts"][0]["Target"] = "/etc"
         self.assertFalse(self.auth("POST", "/containers/create", query="name=anvil-plc", body=config, inspect=inspect)[0])
 
+    def test_field_quality_volume_is_created_and_mounted_only_for_input_bindings(self):
+        node = "plc-1"
+        volume_name = f"anvil-field-quality-{SCENARIO}-{hashlib.sha256(node.encode()).hexdigest()[:16]}"
+        volume_labels = {"anvil.managed": "true", "anvil.purpose": "field-quality",
+                         "anvil.scenario_id": SCENARIO, "anvil.node_id": node,
+                         "anvil.volume_name": volume_name}
+        self.assertTrue(self.auth("POST", "/volumes/create", body={
+            "Name": volume_name, "Driver": "local", "Labels": volume_labels,
+        })[0])
+        config = container_config()
+        config["Env"] = [
+            "PLC_CONFIG=" + json.dumps({"field_bridge": {"bindings": [
+                {"address": "DB1.DBX0.0", "direction": "input"},
+            ]}}),
+            "ANVIL_PROTOCOL_AUDIT_ACK_TOKEN=" + "x" * 43,
+        ]
+        config["Labels"]["anvil.field_quality_buffer"] = "true"
+        config["HostConfig"]["Mounts"].append({
+            "Type": "volume", "Source": volume_name,
+            "Target": "/var/lib/anvil/field-quality", "ReadOnly": False,
+        })
+        audit_name = config["HostConfig"]["Mounts"][0]["Source"]
+        audit_labels = {"anvil.managed": "true", "anvil.purpose": "protocol-audit",
+                        "anvil.scenario_id": SCENARIO, "anvil.node_id": node,
+                        "anvil.volume_name": audit_name}
+        inspect = lambda kind, name: (
+            {"Name": name, "Labels": volume_labels if name == volume_name else audit_labels} if kind == "volume" else
+            {"Name": "anvil-12345678", "Driver": "bridge", "Internal": True,
+             "Labels": {"anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+                        "anvil.zone_id": "default"}} if kind == "network" else None
+        )
+        allowed, reason = self.auth("POST", "/containers/create", query="name=anvil-plc", body=config, inspect=inspect)
+        self.assertTrue(allowed, reason)
+        config["HostConfig"]["Mounts"][-1]["ReadOnly"] = True
+        self.assertFalse(self.auth("POST", "/containers/create", query="name=anvil-plc", body=config, inspect=inspect)[0])
+
     def test_only_scada_may_mount_its_exact_history_buffer_volume(self):
         node = "scada-1"
         volume_name = f"anvil-scada-history-{SCENARIO}-{hashlib.sha256(node.encode()).hexdigest()[:16]}"
@@ -174,16 +372,36 @@ class DockerGateTests(unittest.TestCase):
             "Name": volume_name, "Driver": "local", "Labels": volume_labels,
         })[0])
         config = container_config(image="anvil/scada:test")
-        config["Env"] = ["SCADA_CONFIG={\"durable_history_path\":\"/var/lib/anvil/scada-history/history.sqlite3\",\"durable_history_capacity\":100000}"]
+        source_node = "plc-1"
+        quality_volume_name = f"anvil-field-quality-{SCENARIO}-{hashlib.sha256(source_node.encode()).hexdigest()[:16]}"
+        quality_volume_labels = {"anvil.managed": "true", "anvil.purpose": "field-quality",
+                                 "anvil.scenario_id": SCENARIO, "anvil.node_id": source_node,
+                                 "anvil.volume_name": quality_volume_name}
+        self.assertTrue(self.auth("POST", "/volumes/create", body={
+            "Name": quality_volume_name, "Driver": "local", "Labels": quality_volume_labels,
+        })[0])
+        quality_path = f"/var/lib/anvil/field-quality/{hashlib.sha256(source_node.encode()).hexdigest()[:16]}/links.json"
+        config["Env"] = ["SCADA_CONFIG=" + json.dumps({
+            "durable_history_path": "/var/lib/anvil/scada-history/history.sqlite3",
+            "durable_history_capacity": 100000,
+            "targets": [{"node_id": source_node, "field_quality_path": quality_path,
+                         "field_quality_addresses": ["DB1.DBX0.0"]}],
+        })]
         config["Env"].append("SCADA_HISTORY_ACK_TOKEN=" + "x" * 43)
         config["Labels"]["anvil.node_id"] = node
+        config["Labels"]["anvil.device_type"] = "scada"
         config["Labels"]["anvil.hostname"] = node
         config["Hostname"] = node
         config["NetworkingConfig"]["EndpointsConfig"]["anvil-12345678"]["Aliases"] = [node]
         config["Labels"]["anvil.scada_history_buffer"] = "true"
         config["HostConfig"]["Mounts"] = [{"Type": "volume", "Source": volume_name,
                                              "Target": "/var/lib/anvil/scada-history", "ReadOnly": False}]
-        inspect = lambda kind, _name: ({"Name": volume_name, "Labels": volume_labels} if kind == "volume"
+        config["HostConfig"]["Mounts"].append({
+            "Type": "volume", "Source": quality_volume_name,
+            "Target": "/var/lib/anvil/field-quality/" + hashlib.sha256(source_node.encode()).hexdigest()[:16],
+            "ReadOnly": True,
+        })
+        inspect = lambda kind, name: ({"Name": name, "Labels": quality_volume_labels if name == quality_volume_name else volume_labels} if kind == "volume"
                                        else {"Name": "anvil-12345678", "Driver": "bridge", "Internal": True,
                                              "Labels": {"anvil.managed": "true", "anvil.scenario_id": SCENARIO,
                                                         "anvil.zone_id": "default"}} if kind == "network" else None)
@@ -192,7 +410,7 @@ class DockerGateTests(unittest.TestCase):
         config["Env"][1] = "SCADA_HISTORY_ACK_TOKEN=invalid"
         self.assertFalse(self.auth("POST", "/containers/create", query="name=anvil-scada", body=config, inspect=inspect)[0])
         config["Env"][1] = "SCADA_HISTORY_ACK_TOKEN=" + "x" * 43
-        config["HostConfig"]["Mounts"][0]["Target"] = "/etc"
+        config["HostConfig"]["Mounts"][1]["ReadOnly"] = False
         self.assertFalse(self.auth("POST", "/containers/create", query="name=anvil-scada", body=config, inspect=inspect)[0])
 
     def test_protocol_runtimes_require_bounded_json_logs(self):
@@ -304,6 +522,7 @@ class DockerGateTests(unittest.TestCase):
             "anvil.egress_allowlist": json.dumps(rules, sort_keys=True, separators=(",", ":")),
         }
         config = container_config(image)
+        config["HostConfig"]["Memory"] = 100663296
         config["Cmd"] = ["python", "-u", "egress_proxy.py"]
         config["Hostname"] = "egress-station"
         config["Env"] = ["ANVIL_EGRESS_CONFIG=" + json.dumps({
@@ -364,6 +583,16 @@ class DockerGateTests(unittest.TestCase):
 
     def test_container_create_requires_allowlisted_image_and_full_hardening(self):
         self.assertTrue(self.auth("POST", "/v1.44/containers/create", "name=anvil-plc", body=container_config(), inspect=self.inspect_owned)[0])
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc",
+                                   body=container_config(Memory=1_073_741_824), inspect=self.inspect_owned)[0])
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc",
+                                   body=container_config(NanoCpus=2_000_000_000), inspect=self.inspect_owned)[0])
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc",
+                                   body=container_config(Memory=0), inspect=self.inspect_owned)[0])
+        hmi_config = container_config()
+        hmi_config["Labels"]["anvil.device_type"] = "hmi"
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-hmi",
+                                   body=hmi_config, inspect=self.inspect_owned)[0])
         self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc", body=container_config("nginx:latest"), inspect=self.inspect_owned)[0])
         self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc", body=container_config(Privileged=True), inspect=self.inspect_owned)[0])
         self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc", body=container_config(Binds=["/:/host"]), inspect=self.inspect_owned)[0])
@@ -499,6 +728,7 @@ class DockerGateTests(unittest.TestCase):
             "anvil.ingress_zone_network": "anvil-12345678",
             "anvil.ingress_allowed_peer_ip": "172.17.0.1",
         })
+        config["HostConfig"]["Memory"] = 100663296
         config["Labels"].pop("anvil.protocol_audit_queue", None)
         config["HostConfig"].pop("Mounts", None)
         accepted, detail = gate.authorize("POST", "/containers/create", "name=anvil-ingress",
@@ -565,18 +795,58 @@ class DockerGateTests(unittest.TestCase):
 
     def test_only_an_explicit_route_gateway_may_connect_to_two_owned_zone_networks(self):
         config = container_config()
+        audit_volume_name = f"anvil-protocol-audit-{SCENARIO}-{hashlib.sha256('__anvil_route_route'.encode()).hexdigest()[:16]}"
+        audit_volume_labels = {"anvil.managed": "true", "anvil.purpose": "protocol-audit",
+                               "anvil.scenario_id": SCENARIO, "anvil.node_id": "__anvil_route_route",
+                               "anvil.volume_name": audit_volume_name}
         config["NetworkingConfig"]["EndpointsConfig"]["anvil-operations"] = {
             "IPAMConfig": {"IPv4Address": "10.21.0.3"}, "Aliases": [],
         }
         networks = {
             "anvil-12345678": {"Labels": {"anvil.managed": "true", "anvil.scenario_id": SCENARIO,
                                             "anvil.zone_id": "control"}, "Internal": True,
-                                "IPAM": {"Config": [{"Subnet": "10.20.0.0/24"}]}},
+                                "Id": "network-control",
+                                "IPAM": {"Config": [{"Subnet": "10.20.0.0/24"}]},
+                                "Containers": {"a" * 64: {"IPv4Address": "10.20.0.10/24"}}},
             "anvil-operations": {"Labels": {"anvil.managed": "true", "anvil.scenario_id": SCENARIO,
                                               "anvil.zone_id": "operations"}, "Internal": True,
-                                  "IPAM": {"Config": [{"Subnet": "10.21.0.0/24"}]}},
+                                  "Id": "network-operations",
+                                  "IPAM": {"Config": [{"Subnet": "10.21.0.0/24"}]},
+                                  "Containers": {
+                                      "b" * 64: {"IPv4Address": "10.21.0.10/24"},
+                                      "c" * 64: {"IPv4Address": "10.21.0.20/24"},
+                                  }},
         }
-        inspect = lambda kind, name: networks.get(name) if kind == "network" else None
+        route_containers = {
+            "a" * 64: {"Config": {"Labels": {
+                "anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+                "anvil.node_id": "hmi-1", "anvil.zone_id": "control",
+            }}, "State": {"Status": "running"}, "NetworkSettings": {"Networks": {
+                "control": {"NetworkID": "network-control", "IPAddress": "10.20.0.10/24"},
+            }}},
+            "b" * 64: {"Config": {"Labels": {
+                "anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+                "anvil.node_id": "plc-1", "anvil.zone_id": "operations",
+            }}, "State": {"Status": "running"}, "NetworkSettings": {"Networks": {
+                "operations": {"NetworkID": "network-operations", "IPAddress": "10.21.0.10/24"},
+            }}},
+            "c" * 64: {"Config": {"Labels": {
+                "anvil.managed": "true", "anvil.scenario_id": SCENARIO,
+                "anvil.node_id": "__anvil_field__", "anvil.zone_id": "operations",
+            }}, "State": {"Status": "running"}, "NetworkSettings": {"Networks": {
+                "operations": {"NetworkID": "network-operations", "IPAddress": "10.21.0.20/24"},
+            }}},
+        }
+
+        def inspect(kind, name):
+            if kind == "network":
+                return networks.get(name)
+            if kind == "container":
+                return route_containers.get(name)
+            if kind == "volume" and name == audit_volume_name:
+                return {"Name": audit_volume_name, "Labels": audit_volume_labels}
+            return None
+
         self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-plc", body=config, inspect=inspect)[0])
         config["Labels"].update({
             "anvil.role": "tcp-gateway", "anvil.device_type": "tcp-gateway",
@@ -590,6 +860,7 @@ class DockerGateTests(unittest.TestCase):
         })
         config["Labels"].pop("anvil.protocol_audit_queue", None)
         config["Labels"].update({"anvil.node_id": "__anvil_route_route", "anvil.hostname": "route1"})
+        config["HostConfig"]["Memory"] = 100663296
         config["Hostname"] = "route1"
         control_token = "r" * 43
         gateway_config = {
@@ -627,6 +898,19 @@ class DockerGateTests(unittest.TestCase):
         config["Labels"]["anvil.route_target_port"] = "65536"
         self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-invalid-tcp-route", body=config, inspect=inspect)[0])
         config["Labels"]["anvil.route_target_port"] = "102"
+        config["Labels"]["anvil.route_target_node_id"] = "other-plc"
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-spoofed-destination", body=config, inspect=inspect)[0])
+        config["Labels"]["anvil.route_target_node_id"] = "plc-1"
+        config["Labels"]["anvil.route_target_ip"] = "10.21.0.11"
+        sync_gateway_config()
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-unassigned-destination", body=config, inspect=inspect)[0])
+        config["Labels"]["anvil.route_target_ip"] = "10.21.0.10"
+        sync_gateway_config()
+        config["Labels"]["anvil.route_source_ip"] = "10.20.0.11"
+        sync_gateway_config()
+        self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-unassigned-source", body=config, inspect=inspect)[0])
+        config["Labels"]["anvil.route_source_ip"] = "10.20.0.10"
+        sync_gateway_config()
         config["Labels"]["anvil.route_source_ip"] = "192.0.2.10"
         self.assertFalse(self.auth("POST", "/containers/create", "name=anvil-invalid-source", body=config, inspect=inspect)[0])
         config["Labels"]["anvil.route_source_ip"] = "10.20.0.10"
@@ -636,7 +920,26 @@ class DockerGateTests(unittest.TestCase):
         config["Labels"]["anvil.route_target_port"] = "102"
         config["Labels"]["anvil.route_protocol"] = "s7"
         config["Labels"].update({
-            "anvil.route_target_port": "8765", "anvil.route_target_node_id": "__anvil_field__",
+            "anvil.route_target_ip": "10.21.0.10", "anvil.route_target_node_id": "plc-1",
+            "anvil.route_target_port": "502", "anvil.route_protocol": "modbus-tcp",
+            "anvil.route_inspect_protocol": "modbus-tcp",
+        })
+        sync_gateway_config()
+        config["Labels"]["anvil.protocol_audit_queue"] = "true"
+        config["Env"].append("ANVIL_PROTOCOL_AUDIT_ACK_TOKEN=" + "a" * 43)
+        config["HostConfig"]["Mounts"] = [{"Type": "volume", "Source": audit_volume_name,
+                                             "Target": "/var/lib/anvil/protocol-audit", "ReadOnly": False}]
+        config["HostConfig"]["LogConfig"] = {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}}
+        self.assertTrue(self.auth("POST", "/containers/create", "name=anvil-modbus-audit-route",
+                                  body=config, inspect=inspect)[0])
+        config["Labels"].pop("anvil.protocol_audit_queue")
+        config["HostConfig"].pop("Mounts")
+        config["HostConfig"]["LogConfig"] = {"Type": "json-file", "Config": {}}
+        config["Labels"]["anvil.route_inspect_protocol"] = "none"
+        sync_gateway_config()
+        config["Labels"].update({
+            "anvil.route_target_ip": "10.21.0.20", "anvil.route_target_port": "8765",
+            "anvil.route_target_node_id": "__anvil_field__",
             "anvil.route_protocol": "field-http",
         })
         sync_gateway_config()

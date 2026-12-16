@@ -10,7 +10,7 @@ COPY requirements.lock .
 RUN pip install --no-cache-dir -r requirements.lock
 
 COPY . .
-RUN mkdir -p /var/lib/anvil/retention /var/lib/anvil/protocol-audit && chown -R 65534:65534 /var/lib/anvil
+RUN mkdir -p /var/lib/anvil/retention /var/lib/anvil/protocol-audit /var/lib/anvil/field-quality && chown -R 65534:65534 /var/lib/anvil
 
 EXPOSE 102/tcp
 

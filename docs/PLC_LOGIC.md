@@ -12,7 +12,7 @@ memoria y servidor de protocolo, y el [glosario](glossary.md) para los tipos.
 
 El runtime S7 admite bloques ON/OFF con histéresis (REAL→BOOL), bloques
 combinacionales AND/OR/XOR (BOOL, BOOL→BOOL) con contactos normalmente abiertos
-o cerrados, temporizadores TON/TOF, memorias SR, CTU y secuenciadores one-hot,
+o cerrados, temporizadores TON/TOF/TP, memorias SR, CTU y secuenciadores one-hot,
 evaluados una vez por scan. Son bloques pequeños con semántica definida; no es un
 editor Ladder/ST ni un runtime IEC 61131-3.
 
@@ -41,7 +41,7 @@ vuelve a desplegar.
 
 La opción **Conservar estado de bloques al recrear el PLC** no guarda toda la
 memoria del controlador. Conserva únicamente estados documentados (por ejemplo,
-histéresis, SR, contador, paso de secuencia y tiempo acumulado TON/TOF) en un
+histéresis, SR, contador, paso de secuencia y tiempo acumulado TON/TOF/TP) en un
 volumen Docker del escenario/nodo. El tiempo de temporizador queda pausado
 mientras el contenedor está detenido. Si cambia la configuración de los
 bloques, el estado guardado incompatible se descarta. Borrar el escenario
@@ -107,20 +107,46 @@ otras señales de solo lectura no pueden ser salidas de control.
 
 ## Lógica combinacional BOOL
 
-En **Lógica BOOL · contactos y AND / OR / XOR**, selecciona dos entradas digitales distintas,
+En **Lógica BOOL · contactos y AND / OR / XOR**, selecciona entre dos y ocho entradas BOOL distintas,
 el operador y una salida BOOL. Las entradas admiten señales digitales, entradas
 remotas BOOL y canales DB BOOL de entrada; las salidas admiten válvulas, motores,
-órdenes de bomba y canales DB BOOL de salida. Una salida no se puede compartir
-entre una regla ON/OFF, otro bloque BOOL, memoria SR o TON. El bloque se vuelve a
-evaluar en cada scan y no retiene estado.
+órdenes de bomba y canales DB BOOL de salida. Se pueden añadir hasta seis contactos
+extra a los dos iniciales. AND exige que todos los contactos resulten verdaderos;
+OR requiere al menos uno; XOR da verdadero cuando la cantidad de contactos verdaderos
+es impar. Cada contacto NO utiliza su valor y cada contacto NC lo invierte. Una
+salida no se puede compartir entre una regla ON/OFF, otro bloque BOOL, memoria SR o
+temporizador. El bloque se vuelve a evaluar en cada scan y no retiene estado.
 
-## Memoria SR
+### Ramas en paralelo
 
-En **Memorias SR (reset prioritario)** selecciona dos entradas BOOL distintas y
-una salida BOOL. SET activa la salida, que permanece activa tras liberar SET;
-RESET la desactiva. Si ambas señales están activas durante un scan, RESET
-prevalece. La memoria solo existe en el runtime: al reiniciar el contenedor la
-salida parte del estado inicial configurado y vuelve a evaluarse.
+Un rung puede tener hasta siete ramas paralelas, cada una con entre uno y ocho
+contactos en serie. La rama principal (los contactos configurados en el rung)
+y las ramas adicionales se combinan con OR. Por ello, si hay ramas, la serie
+principal debe usar AND. Por ejemplo:
+
+```text
+(Permiso AND NOT Parada) OR (Manual AND NOT Bloqueo)
+```
+
+La interfaz representa cada rama por separado y deja configurar la polaridad NO
+o NC de sus contactos. Si una de las entradas está stale bajo una política
+`force_off`, la salida del rung queda desenergizada durante ese ciclo aunque
+otra rama esté activa. Los escenarios sin `parallel_branches` mantienen el
+operador plano AND/OR/XOR anterior.
+
+## Memoria biestable SR / RS
+
+En **Memorias biestables SR / RS** selecciona dos entradas BOOL distintas,
+una salida BOOL y la prioridad para el caso en que SET y RESET estén activos
+en el mismo scan. La opción **SR · prioridad SET** activa la salida ante esa
+combinación; **RS · prioridad RESET** la desactiva. Si solo una entrada está
+activa, se aplica esa orden; si ninguna lo está, se conserva el último estado.
+Por compatibilidad, una configuración guardada sin `priority` conserva la
+conducta anterior, equivalente a RS (RESET prioritaria). Una memoria con
+`priority: "set"` corresponde al bloque IEC SR; `priority: "reset"` corresponde
+a RS. La memoria solo existe en el runtime: al reiniciar el contenedor la salida
+parte del estado inicial configurado, salvo que esté activada la retención del
+estado de lógica.
 
 ```json
 {
@@ -131,10 +157,45 @@ salida parte del estado inicial configurado y vuelve a evaluarse.
   ],
   "latches": [
     {"name": "Memoria de marcha", "set_component": "Marcha",
-     "reset_component": "Parada", "output_component": "Bomba"}
+     "reset_component": "Parada", "output_component": "Bomba",
+     "priority": "set"}
   ]
 }
 ```
+
+Para conservar la semántica anterior de prioridad RESET, usa
+`"priority": "reset"` o deja el campo fuera en escenarios existentes.
+`control_logic_smoke.py` verifica en Docker, mediante Snap7, la dominancia SET
+y RESET cuando ambas entradas cambian en el mismo scan; los unitarios cubren
+además retención entre scans y el valor por defecto legacy.
+
+## Detectores de flanco R_TRIG / F_TRIG
+
+El inspector permite añadir un detector IEC de flanco ascendente (`R_TRIG`) o
+descendente (`F_TRIG`) y vincularlo a una entrada BOOL y a una salida BOOL
+escribible. La salida se activa durante un solo scan al detectar el cambio y se
+apaga en el scan siguiente. Cada instancia mantiene el estado previo de su
+entrada; con `retain_logic_state` habilitado ese estado se conserva al recrear
+el contenedor. Si la entrada remota pasa a `stale` y su política es `force_off`,
+el pulso se desactiva y el detector se rearma con entrada baja.
+
+```json
+{
+  "components": [
+    {"type": "digital_input", "name": "Pulsador"},
+    {"type": "valve", "name": "Orden"}
+  ],
+  "edge_triggers": [
+    {"name": "Arranque por flanco", "input_component": "Pulsador",
+     "output_component": "Orden", "mode": "r_trig"}
+  ]
+}
+```
+
+`mode` acepta `r_trig` o `f_trig`; las salidas conducidas quedan en solo lectura
+para HMI/API, igual que las demás salidas de programa. El runtime modela el
+comportamiento discreto por scan y no el retardo eléctrico ni la precisión de un
+PLC físico.
 
 ```json
 {
@@ -156,9 +217,9 @@ exactamente una. Marca **Contacto normalmente cerrado** en una entrada para
 invertir su estado lógico en la rung. Las entradas no pueden ser salidas
 controladas, lo que evita ciclos combinacionales en este editor.
 
-## Temporizadores TON y TOF
+## Temporizadores TON, TOF y TP
 
-En **Temporizadores TON / TOF**, selecciona una entrada BOOL (entrada digital,
+En **Temporizadores TON / TOF / TP**, selecciona una entrada BOOL (entrada digital,
 entrada remota o canal DB BOOL de entrada), una salida BOOL, el modo y un retardo
 entre 10 ms y una hora. TON activa la salida cuando la entrada permanece activa
 durante todo el retardo; al bajar la entrada, la salida se apaga y el conteo vuelve
@@ -169,6 +230,12 @@ y se evalúan por scan, así que la precisión está limitada por el ciclo PLC y
 planificación del contenedor. El estado no es retentivo por defecto. Al activar la
 retención del PLC, el tiempo acumulado del modo correspondiente se restaura y
 queda pausado durante la parada del contenedor.
+
+TP genera un pulso de duración `preset_ms` en el flanco ascendente. La entrada
+puede seguir activa: cuando vence el pulso, la salida baja y no vuelve a subir
+hasta que la entrada haya bajado y aparezca un nuevo flanco ascendente. Un pulso
+en curso se conserva si se habilita la retención; el tiempo queda pausado con el
+contenedor detenido. TP no admite re-disparo mientras el pulso está activo.
 
 También puede declararse en el escenario:
 
@@ -186,8 +253,8 @@ También puede declararse en el escenario:
 ```
 
 El modo predeterminado es `ton`; para el retardo a la desconexión, declara
-`"mode": "tof"`. Los escenarios antiguos que no incluyen `mode` conservan su
-comportamiento TON.
+`"mode": "tof"`, o `"mode": "tp"` para un pulso por flanco ascendente. Los
+escenarios antiguos que no incluyen `mode` conservan su comportamiento TON.
 
 ## Contador CTU
 

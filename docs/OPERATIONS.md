@@ -118,8 +118,10 @@ python3 integration/verify_evidence_bundle.py /ruta/al/anvil-evidence.zip \
 ```
 
 Una verificación sin esa opción demuestra consistencia con el manifiesto incluido,
-pero no autentica quién creó el ZIP. El hash tampoco es una firma digital; para
-verificar autoría se necesitaría una firma y gestión de claves confiables.
+pero no autentica quién creó el ZIP. Para firmar el hash del manifiesto y
+verificarlo con una clave pública confiable, consulta
+[Firma digital de evidencias](EVIDENCE_SIGNING.md). La exportación HTTP no firma
+automáticamente: la clave privada permanece fuera del servidor Anvil.
 
 ## Primer despliegue
 
@@ -132,13 +134,15 @@ docker compose up -d --build
 curl --fail http://127.0.0.1:8000/api/ready
 ```
 
-## Presupuestos de recursos por escenario
+## Presupuestos agregados de recursos
 
 Antes de crear redes, el backend suma los límites de CPU y memoria que asignará
-a los contenedores y rechaza planes que superen el presupuesto. Por defecto, un
-escenario admite como máximo 64 runtime nodes, 4 GiB de límites de memoria y 12
-CPU (nano-CPU Docker). Los límites de cada contenedor siguen aplicándose además
-de este presupuesto.
+a los contenedores y rechaza planes que superen su presupuesto. Por defecto, un
+escenario admite como máximo 64 runtime nodes, 4 GiB de límites de memoria y 15
+CPU (nano-CPU Docker). Además, una reserva agregada SQLite impide que los
+escenarios activos excedan conjuntamente los mismos límites predeterminados de
+nodos, memoria y CPU. Los límites de cada contenedor siguen aplicándose además
+de esos presupuestos.
 
 Se pueden ajustar al host en el archivo `.env` de Docker Compose y reiniciar
 Anvil:
@@ -147,17 +151,51 @@ Anvil:
 ANVIL_SCENARIO_MAX_NODES=64
 ANVIL_SCENARIO_MAX_MEMORY_BYTES=4294967296
 ANVIL_SCENARIO_MAX_NANO_CPUS=15000000000
+ANVIL_HOST_MAX_NODES=64
+ANVIL_HOST_MAX_MEMORY_BYTES=4294967296
+ANVIL_HOST_MAX_NANO_CPUS=15000000000
 ```
 
-Son techos de límites configurados para un escenario, no reservas de capacidad
-ni coordinación entre escenarios simultáneos. El valor predeterminado de 15
-CPU-quota permite el perfil medido de 30 nodos S7/Modbus (15 CPU-quota sumadas),
-incluso en un host que expone 12 CPU: Docker reparte el tiempo físico disponible
-y cada contenedor sigue limitado individualmente. Si muchos PLC ejecutan lógica
-intensiva a la vez, competirán por CPU y sus ciclos pueden retrasarse; ajusta el
-techo a la capacidad que quieras ofrecer y deja margen para backend, host y otros
-escenarios. Una topología con gateways internos también cuenta esos nodos
-runtime. Este presupuesto se aplica por escenario, no globalmente.
+Los tres `ANVIL_SCENARIO_MAX_*` limitan un escenario individual. Los tres
+`ANVIL_HOST_MAX_*` reservan capacidad para todos los escenarios en estado
+`deploying`, `running`, `partial` o `error`; un estado `error` conserva la reserva
+hasta que se detenga correctamente. La transición a `deploying` y el cómputo se
+serializan en una escritura SQLite, por lo que despliegues concurrentes de
+workers que comparten la misma base no pueden reservar dos veces la misma
+capacidad. El presupuesto suma **límites máximos Docker configurados**, no el uso
+real instantáneo. Un error/corrupción en el plan de un escenario activo bloquea
+la nueva reserva para evitar subestimar consumo. El mecanismo requiere SQLite.
+
+El valor predeterminado de 15 CPU-quota permite un escenario medido de 30 nodos
+S7/Modbus (15 CPU-quota sumadas), incluso en un host que expone 12 CPU: Docker
+reparte el tiempo físico y los ciclos pueden retrasarse bajo carga. Si ese
+escenario consume el techo agregado, deténlo o eleva `ANVIL_HOST_MAX_*` después
+de revisar la capacidad disponible. Deja margen para backend, host y otros
+procesos. Una topología con gateways internos también cuenta en el límite de
+nodos runtime.
+
+## Límite de duración del despliegue
+
+Anvil limita a cinco minutos el tiempo asignado a la orquestación de cada
+despliegue. Se puede ajustar desde el `.env` de Compose:
+
+```dotenv
+ANVIL_DEPLOY_TIMEOUT_SECONDS=300
+```
+
+El valor debe ser un número finito mayor que cero. Se lee al iniciar el backend
+y se pasa desde los Compose principal, preview y demo. El presupuesto se comprueba
+entre operaciones Docker y limita también el tiempo restante de espera de los
+healthchecks. Si se agota, Anvil inicia el rollback de los contenedores, redes y
+volúmenes nuevos; la interfaz/API informa del error y el estado puede requerir
+reconciliación si Docker no permite completar la limpieza.
+
+Este es un límite del flujo de orquestación, no una garantía estricta de tiempo
+de respuesta: una llamada Docker ya iniciada tiene su propio timeout (60 s en el
+cliente usado por Anvil) y el rollback puede tardar más. La interfaz muestra el
+tiempo transcurrido y, al finalizar, la duración real observada; no presenta un
+porcentaje ni una estimación de tiempo restante. Aumenta el valor solo tras
+revisar capacidad y tiempos del host.
 
 ## Actualización segura
 

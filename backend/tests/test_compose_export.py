@@ -34,7 +34,8 @@ class ComposeBundleExportTests(unittest.TestCase):
             },
             "devices": [
                 {"node_id": "plc-control", "device_type": "plc-s7", "name": "PLC control",
-                 "ip": "172.30.10.10", "zone_id": "control", "config": {"components": []}},
+                 "ip": "172.30.10.10", "zone_id": "control",
+                 "config": {"components": [], "retain_logic_state": True}},
                 {"node_id": "plc-operations", "device_type": "plc-s7", "name": "PLC operations",
                  "ip": "172.30.11.20", "zone_id": "operations", "config": {"components": []}},
             ],
@@ -64,6 +65,86 @@ class ComposeBundleExportTests(unittest.TestCase):
             self.assertIn("${ANVIL_BUNDLE_IP_CONTROL_PLC_CONTROL_", compose["services"]["plc-control"]["networks"]["zone_control"]["ipv4_address"])
             self.assertEqual({item["zone_id"] for item in metadata["zones"]}, {"control", "operations"})
             self.assertIn("python3 readdress.py --zone", archive.read("README.txt").decode())
+            audit_mount = next(
+                mount for mount in compose["services"]["plc-control"]["volumes"]
+                if mount["target"] == "/var/lib/anvil/protocol-audit"
+            )
+            self.assertFalse(audit_mount["read_only"])
+            self.assertIn(audit_mount["source"], compose["volumes"])
+            self.assertEqual(compose["volumes"][audit_mount["source"]]["labels"], {
+                "anvil.bundle": "true",
+                "anvil.bundle_scenario_id": "portable-bundle-id",
+                "anvil.bundle_node_id": "plc-control",
+                "anvil.purpose": "protocol-audit",
+            })
+            retention_mount = next(
+                mount for mount in compose["services"]["plc-control"]["volumes"]
+                if mount["target"] == "/var/lib/anvil/retention"
+            )
+            self.assertIn(retention_mount["source"], compose["volumes"])
+            self.assertEqual(compose["volumes"][retention_mount["source"]]["labels"]["anvil.purpose"], "plc-retention")
+
+    def test_compose_bundle_exports_scada_durable_history_volume(self) -> None:
+        payload = self.scenario_payload()
+        payload["devices"][0]["config"]["components"] = [
+            {"type": "analog_sensor", "name": "Level", "initial_value": 12.0},
+        ]
+        payload["devices"].append({
+            "node_id": "plant-scada", "device_type": "scada", "name": "Plant SCADA",
+            "ip": "172.30.10.15", "zone_id": "control",
+            "config": {"target_node_ids": "plc-control"},
+        })
+        scenario = ScenarioCreate.model_validate(payload)
+        runtime = ScenarioService._build_runtime_devices(scenario)
+        with zipfile.ZipFile(io.BytesIO(build_compose_bundle("bundle-scada-id", scenario, runtime))) as archive:
+            compose = yaml.safe_load(archive.read("docker-compose.yml"))
+            service = compose["services"]["plant-scada"]
+            config = json.loads(service["environment"]["SCADA_CONFIG"])
+            self.assertEqual(config["durable_history_path"], "/var/lib/anvil/scada-history/history.sqlite3")
+            history_mount = next(
+                mount for mount in service["volumes"]
+                if mount["target"] == "/var/lib/anvil/scada-history"
+            )
+            self.assertFalse(history_mount["read_only"])
+            self.assertEqual(compose["volumes"][history_mount["source"]]["labels"]["anvil.purpose"], "scada-history")
+
+    def test_compose_bundle_shares_field_quality_volume_read_only_with_scada(self) -> None:
+        payload = self.scenario_payload()
+        payload["devices"][0]["config"]["components"] = [
+            {"type": "io_channel", "channel_id": "level", "name": "Level",
+             "direction": "input", "data_type": "REAL", "unit": "%"},
+        ]
+        payload["devices"].append({
+            "node_id": "plant-scada", "device_type": "scada", "name": "Plant SCADA",
+            "ip": "172.30.10.15", "zone_id": "control",
+            "config": {"target_node_ids": "plc-control"},
+        })
+        payload["field_objects"] = [{
+            "object_id": "level-sensor", "type": "analog_sensor", "name": "Level sensor",
+            "zone_id": "control", "min_value": 0, "max_value": 100, "unit": "%",
+        }]
+        payload["signal_connections"] = [{
+            "connection_id": "level-link",
+            "source": {"kind": "field", "object_id": "level-sensor", "port": "value"},
+            "target": {"kind": "device", "node_id": "plc-control",
+                       "address": "DB1.DBD0", "channel_id": "level"},
+        }]
+        scenario = ScenarioCreate.model_validate(payload)
+        runtime = ScenarioService._build_runtime_devices(scenario)
+        with zipfile.ZipFile(io.BytesIO(build_compose_bundle("bundle-field-quality", scenario, runtime))) as archive:
+            compose = yaml.safe_load(archive.read("docker-compose.yml"))
+            plc = compose["services"]["plc-control"]
+            scada = compose["services"]["plant-scada"]
+            source_mount = next(item for item in plc["volumes"]
+                                if item["target"] == "/var/lib/anvil/field-quality")
+            scada_mount = next(item for item in scada["volumes"]
+                               if item["target"].startswith("/var/lib/anvil/field-quality/"))
+            self.assertEqual(source_mount["source"], scada_mount["source"])
+            self.assertFalse(source_mount["read_only"])
+            self.assertTrue(scada_mount["read_only"])
+            scada_config = json.loads(scada["environment"]["SCADA_CONFIG"])
+            self.assertEqual(scada_config["targets"][0]["field_quality_addresses"], ["DB1.DBD0"])
+            self.assertEqual(compose["volumes"][source_mount["source"]]["labels"]["anvil.purpose"], "field-quality")
 
     def test_compose_bundle_exports_opt_in_ingress_only_on_loopback_by_default(self) -> None:
         payload = self.scenario_payload()

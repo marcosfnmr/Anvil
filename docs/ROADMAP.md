@@ -63,11 +63,11 @@ o pendientes son trabajo real de producto y no se consideran capacidad implícit
 
 Implementado y probado:
 
-- Mapa S7 para DB, M, I y Q. Los canales `io_channel` asignan offsets automáticamente por área si se dejan vacíos, o permiten fijar byte y bit BOOL explícitos; el esquema valida solapes, alineación REAL y tamaño de memoria. Los componentes heredados y bloques ON/OFF mantienen su asignación automática en DB.
+- Mapa S7 para DB, M, I y Q. Los canales `io_channel` asignan offsets automáticamente por área si se dejan vacíos, o permiten fijar byte y bit BOOL explícitos. Los componentes S7 heredados (válvulas, motores, señales discretas, sensores REAL, bombas y entradas remotas BOOL/REAL) también permiten offsets DB explícitos; al omitirlos conservan la asignación automática. El esquema valida solapes, alineación REAL y tamaño de memoria. Los bloques internos de lógica mantienen direcciones derivadas.
 - Logs por dispositivo mediante API y WebSocket, con un lector compartido por escenario.
 - Consola de valores en vivo: lectura de válvulas BOOL y sensores REAL.
 - Escritura controlada de válvulas; sensores y direcciones ajenas al mapa son de solo lectura.
-- Ciclo nominal S7 ajustable de 10 a 5000 ms, aplicado al bucle PLC y al puente de E/S de campo.
+- Ciclo nominal S7 ajustable de 10 a 5000 ms, aplicado al bucle PLC y al puente de E/S de campo con plazos monotónicos de frecuencia fija. Los plazos vencidos se omiten y generan aviso, sin ráfagas de recuperación; ambos procesos siguen siendo independientes y el SO no ofrece garantías de tiempo real.
 - Retardo fijo y jitter de respuesta (0–10 000 ms cada uno) configurables en S7 y Modbus TCP. El jitter admite secuencia determinista (por defecto), distribución uniforme o normal, con semilla reproducible; no ofrece garantías de tiempo real.
 - Perfil de fallo S7 `timeout`: el servidor omite respuestas a lecturas/escrituras de datos sin detener el PLC ni cerrar la sesión TCP. No simula desconexión ni tiene probabilidad configurable.
 - Historial reciente de cambios observado en la sesión del navegador.
@@ -135,7 +135,52 @@ respuesta TCP.
 
 ## Orden de resolución del proceso
 
-Las conexiones físicas de topologías acíclicas se ordenan por dependencias y se propagan en una pasada, sin depender del orden en que se serializaron. Los circuitos de retorno ya admitidos (por ejemplo, tanque→válvula→tanque) conservan el bucle iterativo limitado de compatibilidad. Se detecta ese caso, pero aún no hay iteración hasta convergencia ni solver de presión de red; no se debe interpretar el resultado de ciclos complejos como solución hidráulica general.
+Las conexiones físicas de topologías acíclicas se ordenan por dependencias y se propagan en una pasada, sin depender del orden en que se serializaron. Las topologías cíclicas admitidas repiten la propagación hasta que flujos y entradas consecutivas quedan estables con tolerancia absoluta/relativa `1e-9`, o hasta el límite de conexiones hidráulicas + 1 pasadas; el snapshot indica si no converge. Esta iteración estabiliza el estado de propagación, pero no resuelve presiones de lazo ni convierte el runtime en un solver hidráulico general.
+
+### RF-22: barrera acotada multi-PLC implementada; determinismo estricto pendiente
+
+El runtime de proceso conserva su ciclo autónomo configurable por escenario
+(`field_runtime.cycle_ms`, 10–5000 ms; 100 ms por defecto) y cada PLC sigue
+publicando mediante un sondeo asíncrono; el scan no espera a la red ni al proceso.
+El runtime espera hasta `field_runtime.synchronization_timeout_ms` (1–5000 ms;
+50 ms por defecto) a un frame nuevo de cada PLC con enlaces de campo. Si vence
+el plazo, avanza la física con el último conjunto PLC completo, conserva los
+frames parciales y no aplica un mando de un PLC sin el de sus pares. En cuanto
+los participantes estén listos, aplica todos sus frames en un mismo tick y en
+orden estable de `node_id`; la respuesta confirma scan y generación. La espera
+usa una condición que libera el lock, de modo que los `/exchange` pueden completar
+la barrera mientras el worker está esperando.
+
+El runtime rechaza scans/request sequences antiguos y frames contradictorios con
+HTTP 409; frames duplicados idénticos son idempotentes. Un `bridge_session_id`
+UUID permite que un PLC reinicie sus contadores al reiniciar el contenedor; la
+sesión anterior queda retirada para evitar que un frame demorado revierta el
+mando. Si un PLC deja de enviar frames, los demás y el proceso continúan. Se
+conserva el último mando PLC completo y la calidad cambia a `stale` tras
+`field_runtime.bridge_timeout_ms` (100–60000 ms; 2 s por defecto); una
+sesión/scan válido posterior recupera el enlace. El ciclo, la espera de barrera y
+el timeout de enlace se configuran desde el editor. El snapshot informa periodo,
+ticks, overruns, slots omitidos y duración del tick (incluida la espera de
+sincronización), actual y máxima desde el arranque. El editor avisa si se omiten
+slots o si no han llegado scans nuevos de todos los PLC y el proceso conserva
+el último conjunto completo. Si la espera supera el ciclo, el worker omite slots vencidos; los
+plazos dependen del SO y no son tiempo real. El benchmark aislado
+`integration/field_cycle_load_smoke.py` midió en un contenedor de 500 mCPU, con
+3000 sensores constantes y ciclo nominal de 10 ms, 421 ticks/5 s, 41 overruns,
+79 slots omitidos y máximo de 52,846 ms (una ejecución local del 2026-10-16).
+El workflow local queda configurado para repetir ese muestreo sin umbral ligado
+al hardware; esa modificación aún no se publicó ni se ejecutó en CI remoto. Sigue
+pendiente caracterizar múltiples hosts, plataformas y escenarios con PLC conectados.
+
+`plc.tests.test_field_runtime` cubre el lote de dos PLC en una generación,
+independencia del orden de llegada, barrera acotada, retención de generación
+completa ante PLC ausente, frames atrasados, retención stale, recuperación de
+sesión y contadores de overrun/duración bajo carga sintética;
+`integration/field_multiplc_sync_smoke.py` prueba con
+Docker que una bomba y una válvula mandadas por PLC distintos comparten la misma
+generación de proceso y queda incluido en `.github/workflows/ci.yml`. El tramo pendiente es medir sobrecarga prolongada y hacer reproducibles los
+plazos entre plataformas: la barrera acotada no convierte al planificador del SO
+en tiempo real ni garantiza que todos los scans representen el mismo instante.
 
 ## Modbus RTU sobre serie virtual (checkout local)
 
@@ -264,7 +309,7 @@ ya activadas y reconocimientos sí persisten. Expresiones complejas y políticas
 de retención configurable siguen pendientes. Los smokes `hmi_control_smoke.py` y
 `scada_smoke.py` comprobaron en Docker el retardo de 1,5 s.
 
-## Exportación Docker independiente (incremento local)
+## Exportación Docker independiente (RF-30 cubierto)
 
 Cada escenario se puede descargar como ZIP con un `docker-compose.yml` equivalente
 a sus contenedores y redes internas, `scenario.json` versionado y una guía breve.
@@ -309,8 +354,12 @@ gateway solo autoriza la consulta puntual (`stream=false`, `one-shot=true`) para
 contenedores etiquetados como gestionados. Algunos Docker Desktop/WSL no publican
 ciertos contadores; la UI muestra `—` cuando el daemon no entrega el dato. Los
 despliegues ahora suman los techos de CPU/memoria y el número de runtime nodes
-frente a cuotas configurables por escenario. No reservan capacidad ni coordinan
-varios escenarios concurrentes; alertas de capacidad siguen pendientes.
+frente a cuotas configurables por escenario. El mapa muestra una advertencia por
+nodo cuando una muestra reciente y válida llega al 90 % de su límite de memoria o
+al 80 % de CPU en esa muestra. No es una alerta sostenida y no sustituye
+notificaciones operativas. Los despliegues no reservan capacidad ni coordinan
+varios escenarios concurrentes; siguen pendientes umbrales configurables y
+alertas externas.
 
 ## Medición del editor con 100 nodos (smoke ejecutado localmente)
 
@@ -453,9 +502,16 @@ planta y después conectar sus señales.
 
 La interfaz permite crear una copia de un escenario antiguo y convertir sus
 componentes PLC locales en objetos/canales de campo, conservando direcciones DB
-y referencias de lógica; no modifica el original. Faltan geometría, solver
-nodal de presión, retornos, curvas de bomba y condiciones de contorno
-avanzadas. El motor limita caudal en caminos en serie, soporta bifurcaciones
+y referencias de lógica; no modifica el original. El checkout ya incluye un
+solver nodal inicial para algunos grafos cíclicos, con resistencia cuadrática,
+cabeza estática, curvas básicas de bomba, caudal inverso y límites unilaterales
+que pueden dejar en cero una rama hacia un receptor por encima de la altura de
+cierre mientras se conserva el caudal de otras ramas. Siguen pendientes la
+cobertura nodal general, dinámica transitoria, NPSH/cavitación, geometría y
+accesorios detallados, curvas completas de fabricante y condiciones de contorno
+avanzadas. Las bombas ya permiten curva genérica cuadrática además
+del modelo de presión constante; la fórmula, configuración y límites están en
+[FIELD_OBJECTS.md](FIELD_OBJECTS.md). El motor limita caudal en caminos en serie, soporta bifurcaciones
 paralelas simples y bloques visuales de distribuidor porcentual/colector sumador
 con balance conservativo. `integration/process_pipe_smoke.py` verifica el
 recorrido completo en Docker (ver [FIELD_OBJECTS.md](FIELD_OBJECTS.md)).
@@ -496,12 +552,33 @@ Ver [auditoría operativa](AUDIT.md) y [trazabilidad SRS](SRS_TRACEABILITY.md).
 El editor de ejercicios permite programar la interrupción y restauración de una
 ruta habilitada del escenario. El scheduler detiene/inicia el gateway dedicado y
 audita cada transición. La validación rechaza rutas desconocidas o deshabilitadas.
+Las interrupciones admiten duración acotada opcional basada en el reloj activo
+del ejercicio; pausas no consumen tiempo y cancelar/fallar restaura la ruta.
+El editor rechaza añadir una restauración explícita redundante a un corte
+temporizado. `integration/modbus_interception_duration_smoke.py` comprueba con
+Docker que el servicio queda inaccesible durante el corte y vuelve a estar
+disponible automáticamente al vencer.
 `integration/exercise_smoke.py` comprueba en Docker la pérdida y recuperación de
 tráfico S7 entre zonas al detener y volver a iniciar el gateway de una ruta
 declarada, y verifica los eventos auditados y el score del ejercicio. Esto modela
 una caída controlada de servicio, no MITM ni modificación de paquetes.
 # Continuación del SRS — 2026-10-08
 
+- RF-03: el mapa dibuja las flechas de todos los bloques PLC que existen en
+  configuración: reglas ON/OFF, temporizadores, BOOL y ramas paralelas, flancos,
+  memorias, contadores y secuencias; muestra cada entrada hacia cada salida.
+  `test_process_map_renders_links_for_every_plc_logic_block` cubre el catálogo y
+  los marcadores visuales.
+- RF-04: el preflight detecta salidas PLC gobernadas por lógica pero no enlazadas
+  a ningún actuador de campo; al crear el enlace, el aviso desaparece.
+  `test_topology_diagnostics_warns_when_logic_output_is_not_wired_to_field_actuator`
+  cubre ambos estados.
+- RF-04: el preflight detecta señales de sensores de campo que llegan a un canal
+  de entrada PLC sin ser consumidas por ningún bloque de control. El aviso indica
+  sensor, entrada y acción para completar el lazo; desaparece al referenciar el
+  canal desde la lógica. Se mantiene consultivo para permitir ejercicios con
+  mando manual. `test_topology_diagnostics_warns_when_sensor_input_is_not_used_by_plc_logic`
+  cubre el caso desconectado lógicamente y su corrección.
 - RF-04: el preflight detecta fragmentos de proceso físicamente enlazados que no
   forman un recorrido dirigido continuo; las medidas de sensores no crean
   conectividad hidráulica artificial. Acepta depósitos receptores y válvulas de
@@ -536,3 +613,26 @@ puertos host cerrados quedaron verificados. Los estados `stopped` y errores de
 deploy (`deploying → error`) no se relanzan automáticamente. Una subred ocupada
 por otro recurso requiere resolver el conflicto. Docker y SQLite aún no forman
 una transacción distribuida.
+
+
+**Segundo tramo (2026-10-16):** el runtime de campo ahora evalúa el proceso en
+un ciclo monotónico fijo de 100 ms propio del contenedor. Los endpoints
+`/snapshot`, `/exchange` y `/control` ya no avanzan la física; reciben/escriben
+valores contra el estado actual. Las órdenes aceptadas se aplican en el siguiente
+tick, aunque no llegue ninguna consulta, y el servidor omite slots vencidos en
+vez de recuperarlos en ráfaga. La prueba `test_independent_cycle_advances_without_any_http_or_plc_requests` comprueba avance autónomo y
+`test_http_operations_do_not_advance_independent_process_generation` comprueba
+que la generación solo cambia por el tick. La evolución del proceso es autónoma
+respecto del sondeo y las salidas de varios PLC con señales de campo se agrupan
+en una generación común mediante una barrera acotada. Los plazos vencidos
+conservan el último lote completo; los enlaces se marcan `stale` al superar el
+timeout y se recuperan cuando llegan scans nuevos sincronizados. Los tests y
+`integration/field_multiplc_sync_smoke.py` cubren PLC tardíos/perdidos,
+recuperación y el mando conjunto de bomba y válvula. Sigue pendiente
+caracterizar varias plataformas y topologías bajo carga: el scheduler depende
+del sistema operativo y no garantiza tiempo real ni que los scans representen
+el mismo instante físico. Cada tick integra ahora con delta lógico fijo
+`cycle_ms`, y el snapshot separa `simulated_time_seconds` del tiempo de pared;
+la misma secuencia de frames, controles, configuración y semillas produce el
+mismo avance físico, aunque se omitan slots vencidos. Véase el detalle de RF-22 en
+[`SRS_TRACEABILITY.md`](SRS_TRACEABILITY.md).

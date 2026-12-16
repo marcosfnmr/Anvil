@@ -181,7 +181,7 @@ def _scenario_read(path: str, method: str) -> bool:
     if method != "GET":
         return False
     return path == "/api/scenarios" or bool(re.fullmatch(
-        rf"/api/scenarios/{_ID}(?:/(?:export|devices/[^/]+/profile|deployment-bundle|network-routes|services|revisions(?:/{_ID})?|io-map|diagnostics|field-migration-preview|field/values|logs|audit-events(?:/(?:export|integrity))?|status|protocol|events|plcs/[^/]+/values|scada/[^/]+/(?:snapshot|history|history/aggregate|history/export\.csv|alarms)|hmi/[^/]+/values|modbus/[^/]+/values))?",
+        rf"/api/scenarios/{_ID}(?:/(?:export|devices/[^/]+/profile(?:\.csv)?|deployment-bundle|network-routes|services|revisions(?:/{_ID})?|io-map|diagnostics|field-migration-preview|field/values|logs|audit-events(?:/(?:export|integrity))?|status|protocol|events|plcs/[^/]+/values|scada/[^/]+/(?:snapshot|history|history/aggregate|history/export\.csv|alarms)|hmi/[^/]+/values|modbus/[^/]+/values))?",
         path,
     ))
 
@@ -233,7 +233,7 @@ def _scenario_participant_read(path: str, method: str) -> bool:
         return False
     if re.fullmatch(rf"/api/scenarios/{_ID}/captures/{_ID}/pcap", path):
         return False
-    if re.fullmatch(rf"/api/scenarios/{_ID}/(?:export|devices/[^/]+/profile|deployment-bundle|services|revisions(?:/{_ID})?|audit-events/export)", path):
+    if re.fullmatch(rf"/api/scenarios/{_ID}/(?:export|devices/[^/]+/profile(?:\.csv)?|deployment-bundle|services|revisions(?:/{_ID})?|audit-events/export)", path):
         return False
     return _scenario_read(path, method) or bool(re.fullmatch(
         rf"/api/scenarios/{_ID}/(?:exercises(?:/{_ID})?|field/values|hmi/[^/]+/values|modbus/[^/]+/values|scada/[^/]+/(?:snapshot|history|alarms))",
@@ -287,7 +287,10 @@ def _component_template_access(path: str, method: str) -> bool:
 
 
 def _catalog_access(path: str, method: str) -> bool:
-    return method == "GET" and path == "/api/scenarios/catalog"
+    return method == "GET" and path in {
+        "/api/scenarios/catalog",
+        "/api/scenarios/protocols",
+    }
 
 
 def _origin_matches(scope: dict[str, Any], headers: Headers) -> bool:

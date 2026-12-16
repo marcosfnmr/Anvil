@@ -29,16 +29,24 @@ están en `ARG` para que un empaquetador pueda derivar una imagen desde una base
 aprobada; CI y el Compose normal usan los defaults fijados. No reemplaces esos
 defaults por tags flotantes.
 
-CI inventaría las siete imágenes construidas en el job mediante `dpkg-query` y
+CI inventaría las ocho imágenes construidas en el job mediante `dpkg-query` y
 `pip inspect --local`, genera un SBOM SPDX 2.3 por imagen y añade
 `provenance.json` con commit, ID de imagen, plataforma, referencia base y hashes
-de Dockerfiles, locks y SBOM. El workflow adjunta los ficheros como artefacto de
-Actions durante 30 días. Para generarlos localmente después de construir las
-etiquetas `*:ci` que usa CI:
+de Dockerfiles, locks y SBOM. Antes de archivarlos, el verificador comprueba que
+estén las ocho imágenes, que cada SBOM corresponda a su ID inmutable, que los
+hashes y relaciones SPDX coincidan, y que Dockerfiles/locks sigan coincidiendo con
+el checkout. El workflow adjunta los ficheros como artefacto de Actions durante 30
+días. Para generarlos y verificarlos localmente después de construir las etiquetas
+`*:ci` que usa CI:
 
 ```sh
 python integration/container_sbom.py --output-dir artifacts/container-supply-chain
+python integration/container_sbom.py --verify --output-dir artifacts/container-supply-chain
 ```
+
+Para inventariar un tag local distinto sin retaggear imágenes existentes, pasa el
+mismo `--image-tag` a ambos comandos, por ejemplo `--image-tag
+codex-sbom-local`; CI mantiene el tag `ci` por defecto.
 
 El manifiesto actual es un registro de trazabilidad sin firma criptográfica; no
 es una attestation verificable ni acredita por sí mismo la integridad del runner.

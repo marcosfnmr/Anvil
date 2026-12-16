@@ -61,6 +61,7 @@ nav:
       - Acceso a dispositivos OT: ACCESS.md
       - Cuentas y permisos: PLATFORM_ACCESS.md
       - Auditoría: AUDIT.md
+      - Firma de evidencias: EVIDENCE_SIGNING.md
       - Ejercicios: EXERCISES.md
       - Diseño de intercepción protocolaria: PROTOCOL_INTERCEPTION_DESIGN.md
       - Vista previa local: DEMO_PREVIEW.md

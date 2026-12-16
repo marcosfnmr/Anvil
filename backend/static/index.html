@@ -7,18 +7,18 @@
     <title>Anvil — OT Scenario Builder</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=anvil-forge-mark-20261011" />
     <link rel="stylesheet" href="/vendor/drawflow.min.css" />
-    <link rel="stylesheet" href="/style.css?v=canvas-node-cards-20261013" />
+    <link rel="stylesheet" href="/style.css?v=runtime-resource-warnings-20261016" />
     <link rel="stylesheet" href="/events.css" />
-    <link rel="stylesheet" href="/runtime.css?v=field-sequence-1" />
+    <link rel="stylesheet" href="/runtime.css?v=telemetry-screen-fix-20261013" />
     <link rel="stylesheet" href="/accessibility.css" />
-    <link rel="stylesheet" href="/workspace.css?v=canvas-readable-nodes-20261013" />
-    <link rel="stylesheet" href="/process-map.css?v=canvas-links-live-20261013" />
+    <link rel="stylesheet" href="/workspace.css?v=hmi-operator-panel-20261013" />
+    <link rel="stylesheet" href="/process-map.css?v=clear-states-catalog-20261013" />
 </head>
   <body>
     <a class="skip-link" href="#device-selector">Saltar a la configuración de dispositivos</a>
     <div class="app-shell">
       <header class="topbar">
-        <a class="brand" href="/" aria-label="Anvil, inicio">
+        <a class="brand" href="/">
           <img class="brand-mark" src="/favicon.svg?v=anvil-forge-mark-20261009b" alt="" aria-hidden="true" width="40" height="40" />
           <span><strong>ANVIL</strong><small>OT SCENARIO BUILDER</small></span>
         </a>
@@ -28,7 +28,7 @@
         </div>
         <div class="topbar-actions">
           <button id="help-button" class="button button-secondary" type="button">Cómo usar Anvil</button>
-          <div id="scenario-status" class="status-pill status-stopped"><span class="status-dot"></span><span>Detenido</span></div>
+          <div id="scenario-status" class="status-pill status-stopped"><span class="status-dot"></span><span class="status-label">Detenido</span><span class="deployment-elapsed" data-deployment-elapsed aria-hidden="true"></span></div>
           <button id="save-button" class="button button-secondary" type="button">Guardar</button>
           <button id="deploy-button" class="button button-primary" type="button">Desplegar</button>
           <button id="restart-button" class="button button-secondary" type="button" disabled>Reiniciar</button>
@@ -74,7 +74,9 @@
         <section class="canvas-panel" aria-label="Lienzo del escenario">
           <div class="canvas-toolbar"><div><span class="eyebrow">TOPOLOGÍA</span><strong id="canvas-summary">0 dispositivos</strong></div>
             <div id="canvas-network-hint" class="canvas-hint">Una red compartida por escenario</div>
-            <details class="zone-editor"><summary>Zonas Purdue</summary><div class="zone-editor-body"><p class="section-help">Cada zona usa una red Docker interna. El tráfico entre zonas está bloqueado; aún no hay rutas configurables.</p><div id="zone-list"></div><button id="add-zone-button" class="tiny-button" type="button">Añadir zona</button></div></details></div>
+            <details class="zone-editor"><summary>Zonas Purdue</summary><div class="zone-editor-body"><p class="section-help">Cada zona usa una red Docker interna. El tráfico entre zonas está bloqueado; aún no hay rutas configurables.</p><div id="zone-list"></div><button id="add-zone-button" class="tiny-button" type="button">Añadir zona</button></div></details>
+            <details class="zone-editor field-runtime-settings"><summary>Ritmo del proceso</summary><div class="zone-editor-body"><p class="section-help">Elige dónde se ejecuta el motor central del proceso. Los objetos de campo pueden estar en otras zonas; cada enlace cruzado necesita habilitar su gateway desde el inspector.</p><label>Zona de ejecución del motor<select id="field-runtime-zone"><option value="">Automática (zona de campo conectada)</option></select></label><label>Ciclo del proceso (ms)<input id="field-cycle-ms" type="number" min="10" max="5000" step="1" value="100"></label><label>Espera máxima para sincronizar PLC (ms)<input id="field-sync-timeout-ms" type="number" min="1" max="5000" step="1" value="50"></label><label>Timeout de enlace PLC-campo (ms)<input id="field-bridge-timeout-ms" type="number" min="100" max="60000" step="100" value="2000"></label></div></details>
+            <p id="process-runtime-status" class="process-runtime-status" role="status" aria-live="polite" hidden></p></div>
           <div id="drawflow" class="drawflow-canvas"></div>
           <div id="empty-canvas" class="empty-canvas"><div class="empty-icon" aria-hidden="true">＋</div>
             <h1>Tu laboratorio OT</h1><span>Añade un dispositivo, configura sus señales y despliega.</span>
@@ -99,8 +101,16 @@
               <button class="runtime-tab" data-runtime-tab="exercise" type="button">Ejercicios</button>
               <button class="runtime-tab" data-runtime-tab="audit" type="button">Auditoría</button>
             </div><span id="log-connection" class="runtime-connection">Sin escenario</span></header>
-            <p id="value-status" class="value-status" role="status">Guarda un escenario para ver sus señales.</p>
-            <div id="io-map" class="runtime-view" data-runtime-view="map"></div>
+            <div class="runtime-view telemetry-view" data-runtime-view="map">
+              <div class="telemetry-overview"><p id="value-status" class="value-status" role="status">Selecciona un escenario para ver sus señales.</p><span class="telemetry-count" data-telemetry-summary aria-live="polite"></span></div>
+              <div class="telemetry-toolbar">
+                <label class="telemetry-search"><span class="sr-only">Buscar señales</span><input type="search" data-telemetry-search placeholder="Buscar por nombre o dirección" aria-label="Buscar señales por nombre, dirección o dispositivo"></label>
+                <label class="telemetry-filter"><span class="sr-only">Dispositivo</span><select data-telemetry-device aria-label="Filtrar por dispositivo"><option value="">Todos los dispositivos</option></select></label>
+                <label class="telemetry-filter"><span class="sr-only">Estado</span><select data-telemetry-quality aria-label="Filtrar por estado"><option value="">Todos los estados</option><option value="good">Vigentes</option><option value="stale">Desfasados</option><option value="waiting">Sin dato</option><option value="error">Con error</option><option value="fault">Fallo de proceso</option></select></label>
+              </div>
+              <div class="telemetry-columns" aria-hidden="true"><span>Señal</span><span>Valor</span><span>Estado</span><span></span></div>
+              <div id="io-map" class="telemetry-groups"></div>
+            </div>
             <div id="signal-history" class="runtime-view" data-runtime-view="history" hidden></div>
             <div id="runtime-protocol" class="runtime-view" data-runtime-view="protocol" hidden></div>
             <div id="runtime-logs" class="runtime-view" data-runtime-view="logs" hidden></div>
@@ -268,6 +278,6 @@
     </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script src="/vendor/drawflow.min.js"></script>
-    <script type="module" src="/bootstrap.js?v=canvas-node-cards-20261013"></script>
+    <script type="module" src="/bootstrap.js?v=s7-cpu-profile-rf16-20261019"></script>
   </body>
 </html>

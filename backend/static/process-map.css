@@ -11,6 +11,16 @@
 .field-node[data-state=off] .field-icon { background: #304154; }
 .field-node[data-state=stale], .field-node[data-state=error] { border-color: #ffbd74; }
 .field-values { white-space: pre-line; font-size: 12px; line-height: 1.5; padding: 10px 0; color: #e5f0fa; }
+.field-values::before, .field-live::before { display: block; margin-bottom: 4px; color: #c2ced8; font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.field-values[data-quality=good]::before, .field-live[data-quality=good]::before { color: #83e6b4; content: "● Dato vigente"; }
+.field-values[data-quality=stale]::before, .field-live[data-quality=stale]::before { color: #ffd083; content: "◷ Dato obsoleto · último valor conservado"; }
+.field-values[data-quality=waiting]::before, .field-live[data-quality=waiting]::before { color: #bdd6eb; content: "… Esperando lectura"; }
+.field-values[data-quality=stopped]::before, .field-live[data-quality=stopped]::before { color: #aab7c3; content: "Ⅱ Escenario detenido"; }
+.field-values[data-quality=error]::before, .field-live[data-quality=error]::before { color: #ff9b9b; content: "! Sin conexión"; }
+.field-values[data-quality=fault]::before, .field-live[data-quality=fault]::before { color: #ff9b9b; content: "! Fallo simulado"; }
+.field-node[data-quality=error], .field-node[data-quality=fault] { border-color: #d46b69; }
+.field-node[data-quality=stale], .field-node[data-quality=waiting] { border-color: #b68a4c; }
+.field-node[data-quality=good] { border-color: #4c987a; }
 .field-node footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .field-node footer small { width: 100%; order: -1; }
 .field-node button { border: 1px solid #718698; background: #233244; color: #fff; border-radius: 6px; padding: 5px 8px; font-size: 12px; cursor: pointer; }
@@ -61,6 +71,7 @@
 .network-link-body li { padding: 4px 0; }
 .network-link-body li button { margin-left: 6px; padding: 3px 6px; }
 .canvas-toolbar { flex-wrap: wrap; align-items: flex-start; }
+.process-runtime-status { flex: 1 1 100%; margin: 0; padding: 7px 10px; border: 1px solid #d7a24e; border-radius: 7px; color: #ffe0a5; background: #392b19; font-size: 12px; line-height: 1.45; }
 .drawflow-canvas .drawflow { transform-origin: 0 0; }
 .viewport-controls { display: flex; align-items: center; gap: 6px; }
 .viewport-controls button { padding: 7px 10px; }
@@ -71,7 +82,7 @@
 
 .node-field-object { border-color: #68d4b2 !important; }
 .field-node-ports { display: grid; gap: 4px; padding: 8px 0; font-size: 11px; color: #bfeada; }
-.field-live { font-size: 12px; padding: 8px 0; line-height: 1.5; color: #e5f0fa; }
+.field-live { font-size: 12px; padding: 8px 0; line-height: 1.5; color: #e5f0fa; overflow-wrap: anywhere; }
 .field-port { padding: 12px 0; border-bottom: 1px solid #435567; }
 .field-port label { display: grid; gap: 6px; margin: 8px 0; }
 .field-port button, .independent-field button { border: 1px solid #718698; background: #233244; color: #fff; border-radius: 6px; padding: 7px 10px; cursor: pointer; }

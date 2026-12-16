@@ -73,6 +73,8 @@ class ScenarioProtocolTraceCursor(SQLModel, table=True):
     same_timestamp_hashes_json: str = Field(default="[]")
     dropped_events_seen: int = Field(default=0)
     last_queue_id: int = Field(default=0)
+    queue_generation: str = Field(default="", max_length=32)
+    last_queue_cursor: int = Field(default=0)
 
 
 class ScenarioFieldAuditState(SQLModel, table=True):

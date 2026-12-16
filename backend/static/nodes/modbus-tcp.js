@@ -9,7 +9,7 @@ function uniqueNodeId(index) {
 registerNodeType("modbus-tcp", {
   label: "Dispositivo Modbus TCP/RTU",
   shortLabel: "Modbus TCP/RTU",
-  description: "Servidor Modbus TCP o RTU en serie virtual",
+  description: "Servidor Modbus TCP/RTU con coils y registros configurables.",
   icon: "MB",
   className: "node-modbus-tcp",
   create(index = 1, suggestedIp = `172.30.100.${index + 9}`) {

@@ -30,6 +30,10 @@ canal nuevo cuando se inserta para evitar reutilizar un enlace de campo del
 escenario del publicador. Las entradas S7 `remote_input` no se pueden compartir
 porque contienen referencias a otro PLC y direcciones específicas del escenario.
 
+En Modbus TCP se admiten presets de los cuatro espacios de datos: coils y
+holding registers se publican como escribibles; discrete inputs e input
+registers mantienen acceso de solo lectura cuando se construye el mapa de E/S.
+
 Los presets no son una extensión ejecutable del catálogo. Para añadir un tipo de
 componente nuevo hacen falta cambios de código en el modelo, runtime, adaptador,
 interfaz y pruebas. Los presets sí admiten revisiones sucesivas: el publicador o

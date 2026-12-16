@@ -7,6 +7,102 @@ from typing import Any
 from pydantic import ValidationError
 
 
+def _format_error_path(location: tuple[Any, ...]) -> str:
+    """Render nested validation locations with list indices users can follow."""
+    path = ""
+    for part in location:
+        if isinstance(part, int):
+            path += f"[{part}]"
+        else:
+            path += ("." if path else "") + str(part)
+    return path
+
+
+def _validation_message(item: dict[str, Any]) -> str:
+    """Translate common schema errors into short, actionable Spanish guidance."""
+    error_type = item.get("type")
+    context = item.get("ctx") or {}
+    messages = {
+        "missing": "Este campo es obligatorio.",
+        "extra_forbidden": "Este campo no está admitido; elimínalo o usa un campo compatible.",
+        "int_parsing": "Introduce un número entero.",
+        "float_parsing": "Introduce un número válido.",
+        "bool_parsing": "Indica un valor booleano válido (sí o no).",
+        "bool_type": "Indica un valor booleano válido (sí o no).",
+        "string_type": "Introduce un texto.",
+        "list_type": "Se esperaba una lista de elementos.",
+        "dict_type": "Se esperaba un objeto de configuración.",
+        "model_type": "Se esperaba un objeto de configuración.",
+        "finite_number": "El valor debe ser un número finito.",
+        "url_parsing": "Introduce una URL válida.",
+    }
+    if error_type in messages:
+        return messages[error_type]
+    if error_type in {"greater_than", "greater_than_equal", "less_than", "less_than_equal"}:
+        operator = {
+            "greater_than": "mayor que", "greater_than_equal": "mayor o igual que",
+            "less_than": "menor que", "less_than_equal": "menor o igual que",
+        }[error_type]
+        bound = context.get({
+            "greater_than": "gt", "greater_than_equal": "ge",
+            "less_than": "lt", "less_than_equal": "le",
+        }[error_type])
+        if bound is not None:
+            return f"El valor debe ser {operator} {bound}."
+    if error_type in {"literal_error", "enum"}:
+        return "El valor no coincide con las opciones permitidas para este campo."
+    if error_type in {"string_too_short", "too_short"}:
+        minimum = context.get("min_length")
+        if minimum is not None:
+            return f"Introduce al menos {minimum} caracteres o elementos."
+    if error_type in {"string_too_long", "too_long"}:
+        maximum = context.get("max_length")
+        if maximum is not None:
+            return f"Introduce como máximo {maximum} caracteres o elementos."
+    # Custom validators generally provide domain-specific Spanish messages;
+    # retain them instead of replacing useful context with a generic phrase.
+    return str(item.get("msg") or "El valor de este campo no es válido.")
+
+
+def format_validation_errors(error: ValidationError) -> list[dict[str, str]]:
+    """Preserve precise paths and localize common schema errors for users."""
+    return [
+        {"code": item["type"], "path": _format_error_path(item["loc"]),
+         "message": _validation_message(item)}
+        for item in error.errors(include_url=False)
+    ]
+
+
+def _plc_logic_inputs(config: Any) -> set[str]:
+    """Collect component names read by configured PLC logic blocks."""
+    inputs: set[str] = set()
+    inputs.update(item.input_component for item in config.control_rules)
+    for rule in config.boolean_rules:
+        inputs.update((rule.input_a_component, rule.input_b_component))
+        inputs.update(item.component for item in rule.extra_inputs)
+        inputs.update(item.component for branch in rule.parallel_branches for item in branch.contacts)
+    inputs.update(item.input_component for item in config.edge_triggers)
+    inputs.update(item.input_component for item in config.timers)
+    for item in config.latches:
+        inputs.update((item.set_component, item.reset_component))
+    for item in config.counters:
+        inputs.update((item.count_component, item.reset_component))
+    for item in config.sequences:
+        inputs.update((item.advance_component, item.reset_component))
+    return inputs
+
+
+def _plc_logic_outputs(config: Any) -> set[str]:
+    """Collect PLC components driven by configured logic blocks."""
+    outputs = {
+        item.output_component
+        for item in (*config.control_rules, *config.boolean_rules, *config.edge_triggers,
+                     *config.timers, *config.latches, *config.counters)
+    }
+    outputs.update(output for sequence in config.sequences for output in sequence.steps)
+    return outputs
+
+
 def diagnose_scenario(
     scenario: Any,
     runtime_status: dict[str, Any] | None = None,
@@ -22,10 +118,7 @@ def diagnose_scenario(
         ScenarioCreate.model_validate(payload)
         errors: list[dict[str, Any]] = []
     except ValidationError as exc:
-        errors = [
-            {"code": item["type"], "path": ".".join(map(str, item["loc"])), "message": item["msg"]}
-            for item in exc.errors(include_url=False)
-        ]
+        errors = format_validation_errors(exc)
     except ValueError as exc:
         errors = [{"code": "invalid_topology", "path": "", "message": str(exc)}]
 
@@ -105,7 +198,7 @@ def diagnose_scenario(
     }
     flow_object_types = {
         "pump", "variable_speed_drive", "tank", "pipe", "valve",
-        "proportional_valve", "flow_splitter", "flow_mixer",
+        "proportional_valve", "flow_splitter", "flow_mixer", "reactor",
     }
     flow_objects = {
         item.object_id: item for item in scenario.field_objects
@@ -175,7 +268,7 @@ def diagnose_scenario(
             warn("field_signal_route_blocked", device.node_id,
                  f"La señal «{link.connection_id}» de {field_object.name} a {device.name} está bloqueada; habilita la ruta al runtime de campo.")
     for item in scenario.field_objects:
-        if item.type in {"valve", "motor", "pump"} and (item.object_id, "command") not in connected_field_ports:
+        if item.type in {"valve", "motor", "pump", "heater"} and (item.object_id, "command") not in connected_field_ports:
             warn("actuator_without_command", item.object_id,
                  f"Conecta la entrada de mando de «{item.name}» a una salida de PLC, o controla el objeto desde la API de campo.")
         if item.type == "analog_sensor" and (item.object_id, "value") not in connected_field_ports:
@@ -185,9 +278,9 @@ def diagnose_scenario(
             endpoint.object_id == item.object_id
             for connection in scenario.process_connections
             for endpoint in (connection.source, connection.target)
-        ) and item.type in {"pump", "valve", "analog_sensor"}:
+        ) and item.type in {"pump", "valve", "analog_sensor", "reactor", "heater"}:
             warn("field_process_unconnected", item.object_id,
-                 f"«{item.name}» no participa en una conexión de proceso físico; su estado no alterará el modelo hidráulico.")
+                 f"«{item.name}» no participa en una conexión de proceso físico; su estado no alterará el modelo de proceso.")
         if item.type == "tank":
             missing = [port for port in ("inlet", "outlet") if (item.object_id, port) not in connected_process_ports]
             if missing:
@@ -205,12 +298,37 @@ def diagnose_scenario(
             if missing:
                 warn("flow_mixer_incomplete", item.object_id,
                      f"«{item.name}» necesita sus dos entradas y una salida conectadas; faltan: {', '.join(missing)}.")
+        if item.type == "reactor":
+            required = ("process_in", "process_out")
+            missing = [port for port in required if (item.object_id, port) not in connected_process_ports]
+            if missing:
+                warn("reactor_process_incomplete", item.object_id,
+                     f"«{item.name}» necesita entrada y salida de caudal conectadas; faltan: {', '.join(missing)}.")
 
     for device in scenario.devices:
         if device.device_type == "hmi" and not device.config.target_node_ids.strip():
             warn("hmi_without_targets", device.node_id,
                  f"Selecciona al menos un PLC S7 o dispositivo Modbus para que «{device.name}» pueda mostrar señales.")
         if device.device_type == "plc-s7":
+            sensor_types = {"analog_sensor", "digital_input", "alarm"}
+            sensor_input_channels = {
+                component.channel_id: component
+                for component in device.config.components
+                if component.type == "io_channel" and component.direction == "input"
+                and component.channel_id
+            }
+            used_logic_inputs = _plc_logic_inputs(device.config)
+            for link in scenario.signal_connections:
+                if link.source.kind != "field" or link.target.kind != "device" \
+                        or link.target.node_id != device.node_id:
+                    continue
+                field_object = field_objects_by_id.get(link.source.object_id)
+                channel = sensor_input_channels.get(link.target.channel_id)
+                if (field_object is None or field_object.type not in sensor_types
+                        or channel is None or channel.name in used_logic_inputs):
+                    continue
+                warn("plc_sensor_input_unused", device.node_id,
+                     f"La medida de «{field_object.name}» llega a la entrada «{channel.name}» de «{device.name}», pero ningún bloque de lógica la usa; añádela a una condición, temporizador, memoria, contador o secuencia.")
             # Standalone field actuators are bound to explicit S7 output
             # channels.  Warn only when one of those channels is absent from
             # every supported logic-block output. Manual HMI/API writes are
@@ -225,7 +343,10 @@ def diagnose_scenario(
                     field_endpoint.kind == "field"
                     and field_endpoint.port == "command"
                     and field_objects_by_id.get(field_endpoint.object_id) is not None
-                    and field_objects_by_id[field_endpoint.object_id].type in {"valve", "motor", "pump"}
+                    and field_objects_by_id[field_endpoint.object_id].type in {
+                        "valve", "proportional_valve", "motor", "pump",
+                        "variable_speed_drive", "heater",
+                    }
                     for field_endpoint in (link.source, link.target)
                 )
             ]
@@ -233,29 +354,19 @@ def diagnose_scenario(
             linked_output_addresses = {endpoint.address for endpoint in linked_device_endpoints}
             plc_adapter = __import__("devices", fromlist=["DEVICE_REGISTRY"]).DEVICE_REGISTRY["plc-s7"]()
             runtime_device = plc_adapter.build_runtime_device(device)
-            output_names = {
-                point["component_name"] for point in plc_adapter.build_io_map(runtime_device)
+            output_points = [point for point in plc_adapter.build_io_map(runtime_device)
                 if point["component_type"] == "io_channel"
-                and point.get("direction") == "output"
-                and (point.get("channel_id") in linked_output_channels
-                     or point["address"] in linked_output_addresses)
+                and point.get("direction") == "output"]
+            logic_outputs = _plc_logic_outputs(device.config)
+            output_names = {
+                point["component_name"] for point in output_points
+                if (point.get("channel_id") in linked_output_channels
+                    or point["address"] in linked_output_addresses)
             }
-            logic_outputs = {
-                rule.output_component for rule in (
-                    *device.config.control_rules,
-                    *device.config.boolean_rules,
-                    *device.config.timers,
-                    *device.config.latches,
-                    *device.config.counters,
-                )
-            }
-            logic_outputs.update(
-                output for sequence in device.config.sequences for output in sequence.steps
-            )
             standalone_uncontrolled = output_names - logic_outputs
             legacy_outputs = {
                 component.name for component in device.config.components
-                if component.type in {"valve", "motor", "pump"}
+                if component.type in {"valve", "motor", "pump", "heater"}
             }
             for output_name in sorted(legacy_outputs - logic_outputs):
                 warn("plc_without_control_logic", device.node_id,
@@ -263,6 +374,21 @@ def diagnose_scenario(
             for output_name in sorted(standalone_uncontrolled):
                 warn("plc_output_without_control_logic", device.node_id,
                      f"La salida «{output_name}» de «{device.name}» está conectada a un actuador independiente, pero ningún bloque de lógica la gobierna; el actuador solo responderá a mandos manuales.")
+            field_actuator_types = {
+                "valve", "proportional_valve", "motor", "pump",
+                "variable_speed_drive", "heater",
+            }
+            has_field_actuator = any(item.type in field_actuator_types for item in scenario.field_objects)
+            if has_field_actuator:
+                for point in output_points:
+                    component_name = point["component_name"]
+                    if component_name not in logic_outputs:
+                        continue
+                    channel_id = point.get("channel_id")
+                    if channel_id in linked_output_channels or point["address"] in linked_output_addresses:
+                        continue
+                    warn("plc_logic_output_unconnected", device.node_id,
+                         f"El bloque de control escribe «{component_name}» en «{device.name}», pero esa salida no está conectada a una entrada de mando de un actuador de campo; crea el enlace de señal o confirma que la salida solo se usa por protocolo.")
     if len(scenario.network.zones) > 1:
         warn("zones_are_isolated", "", "Las zonas Purdue se despliegan aisladas por defecto. Solo se permiten los flujos S7/Modbus, campo HTTP o TCP por puerto declarados y habilitados; no hay routing L3 ni ACL entre equipos de una misma zona.")
     for route in scenario.network_routes:

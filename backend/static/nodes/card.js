@@ -27,6 +27,7 @@ export function renderDeviceCard({ type, name, icon, kind, ip, endpointLabel = "
         <span class="node-state" title="Estado del contenedor">Sin desplegar</span>
         <span class="device-node-endpoint"><small>${escapeNodeText(endpointLabel)}</small><strong title="${escapeNodeText(ip)}">${escapeNodeText(ip)}</strong></span>
       </div>
+      <p class="node-runtime-error" data-runtime-error hidden></p>
       <div class="device-node-body">${items}</div>
     </article>`;
 }

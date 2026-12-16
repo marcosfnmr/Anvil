@@ -46,7 +46,10 @@ try:
         from field_bridge import quality_for
         address = (f"DB{db}.DBX{offset}.{bit}" if area == "DB" else f"{area}{offset}.{bit}") if data_type == "BOOL" else (f"DB{db}.DBD{offset}" if area == "DB" else f"{area}D{offset}")
         communication = quality_for(address)
-        if communication is not None: response['communication'] = communication
+        if communication is not None:
+            response['communication'] = communication
+            if communication.get('process_quality') is not None:
+                response['process_quality'] = communication['process_quality']
     except ImportError:
         pass
     print(json.dumps(response))

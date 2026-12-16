@@ -92,6 +92,63 @@ class ControlLogicTests(unittest.TestCase):
         logic.apply()
         self.assertFalse(buffers[1][1] & 1)
 
+    def test_tp_generates_fixed_pulse_on_rising_edge_and_retriggers_only_after_low(self):
+        buffers = {1: bytearray(4)}
+        timer = {"name": "pulse", "input_db": 1, "input_byte_offset": 0, "input_bit_offset": 0,
+                 "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0,
+                 "mode": "tp", "preset_ms": 1000}
+        now = [0.0]
+        logic = ControlLogic([], buffers, [timer], clock=lambda: now[0])
+
+        buffers[1][0] = 1
+        logic.apply()
+        self.assertTrue(buffers[1][1] & 1)
+        now[0] = 0.4
+        logic.apply()
+        self.assertTrue(buffers[1][1] & 1)
+        now[0] = 1.0
+        logic.apply()
+        self.assertFalse(buffers[1][1] & 1)
+
+        # Holding the input high must not restart a completed pulse.
+        now[0] = 1.5
+        logic.apply()
+        self.assertFalse(buffers[1][1] & 1)
+        buffers[1][0] = 0
+        logic.apply()
+        now[0] = 2.0
+        logic.apply()
+        buffers[1][0] = 1
+        now[0] = 2.1
+        logic.apply()
+        self.assertTrue(buffers[1][1] & 1)
+        now[0] = 3.1
+        logic.apply()
+        self.assertFalse(buffers[1][1] & 1)
+
+    def test_tp_retained_pulse_resumes_with_remaining_time_after_restart(self):
+        buffers = {1: bytearray(4)}
+        timer = {"name": "pulse", "input_db": 1, "input_byte_offset": 0, "input_bit_offset": 0,
+                 "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0,
+                 "mode": "tp", "preset_ms": 1000}
+        now = [0.0]
+        running = ControlLogic([], buffers, [timer], clock=lambda: now[0])
+        buffers[1][0] = 1
+        running.apply()
+        now[0] = 0.4
+        running.apply()
+        retained = running.export_state()
+
+        buffers[1][1] = 0
+        restarted_now = [50.0]
+        restarted = ControlLogic([], buffers, [timer], clock=lambda: restarted_now[0], retained_state=retained)
+        restarted.apply()
+        self.assertTrue(buffers[1][1] & 1)
+        self.assertTrue(restarted.timer_previous["pulse"])
+        restarted_now[0] = 50.6
+        restarted.apply()
+        self.assertFalse(buffers[1][1] & 1)
+
     def test_state_restore_ignores_configuration_mismatch_and_invalid_values(self):
         buffers = {1: bytearray(4)}
         rule = {"name": "alarm", "input_db": 1, "input_byte_offset": 0,
@@ -240,6 +297,93 @@ class ControlLogicTests(unittest.TestCase):
                 logic.apply()
                 self.assertEqual(bool(buffers[1][1] & 1), expected)
 
+    def test_boolean_rung_evaluates_up_to_eight_contacts_with_polarity(self):
+        buffers = {1: bytearray(3)}
+        rule = {"name": "four-contact rung", "input_a_db": 1, "input_a_byte_offset": 0, "input_a_bit_offset": 0,
+                "input_b_db": 1, "input_b_byte_offset": 0, "input_b_bit_offset": 1,
+                "extra_inputs": [{"db": 1, "byte_offset": 0, "bit_offset": 2, "negated": False},
+                                 {"db": 1, "byte_offset": 0, "bit_offset": 3, "negated": True}],
+                "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0, "operator": "and"}
+        logic = ControlLogic([], buffers, boolean_rules=[rule])
+        for raw in range(16):
+            buffers[1][0] = raw
+            logic.apply()
+            values = [bool(raw & (1 << bit)) for bit in range(3)] + [not bool(raw & 8)]
+            self.assertEqual(bool(buffers[1][1] & 1), all(values), f"AND inputs={raw:04b}")
+        rule["operator"] = "or"
+        for raw in range(16):
+            buffers[1][0] = raw
+            logic.apply()
+            values = [bool(raw & (1 << bit)) for bit in range(3)] + [not bool(raw & 8)]
+            self.assertEqual(bool(buffers[1][1] & 1), any(values), f"OR inputs={raw:04b}")
+        rule["operator"] = "xor"
+        for raw in range(16):
+            buffers[1][0] = raw
+            logic.apply()
+            values = [bool(raw & (1 << bit)) for bit in range(3)] + [not bool(raw & 8)]
+            self.assertEqual(bool(buffers[1][1] & 1), sum(values) % 2 == 1, f"XOR inputs={raw:04b}")
+        legacy = dict(rule)
+        legacy.pop("extra_inputs")
+        self.assertEqual(ControlLogic([], buffers, boolean_rules=[legacy])._state_fingerprint,
+                         ControlLogic([], buffers, boolean_rules=[{**legacy, "extra_inputs": [], "parallel_branches": []}])._state_fingerprint)
+
+    def test_boolean_rung_evaluates_series_and_parallel_contact_branches(self):
+        buffers = {1: bytearray(3)}
+        rule = {"name": "pump interlock", "input_a_db": 1, "input_a_byte_offset": 0, "input_a_bit_offset": 0,
+                "input_b_db": 1, "input_b_byte_offset": 0, "input_b_bit_offset": 1,
+                "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0,
+                "operator": "and", "parallel_branches": [{"contacts": [
+                    {"db": 1, "byte_offset": 0, "bit_offset": 2},
+                    {"db": 1, "byte_offset": 0, "bit_offset": 3, "negated": True}]},
+                    {"contacts": [
+                    {"db": 1, "byte_offset": 0, "bit_offset": 4},
+                    {"db": 1, "byte_offset": 0, "bit_offset": 5}]}]}
+        unsafe = set()
+        logic = ControlLogic([], buffers, boolean_rules=[rule], safe_off_inputs_provider=lambda: unsafe)
+        for raw in range(64):
+            buffers[1][0] = raw
+            logic.apply()
+            expected = (bool(raw & 1 and raw & 2)
+                        or bool(raw & 4 and not raw & 8)
+                        or bool(raw & 16 and raw & 32))
+            self.assertEqual(bool(buffers[1][1] & 1), expected, f"inputs={raw:06b}")
+        unsafe.add((1, 0, 3))
+        buffers[1][0] = 0b0011
+        logic.apply()
+        self.assertFalse(buffers[1][1] & 1)
+
+    def test_iec_edge_triggers_emit_one_scan_pulses_and_retain_input_state(self):
+        buffers = {1: bytearray(3)}
+        triggers = [
+            {"name": "rise", "input_db": 1, "input_byte_offset": 0, "input_bit_offset": 0,
+             "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0, "mode": "r_trig"},
+            {"name": "fall", "input_db": 1, "input_byte_offset": 0, "input_bit_offset": 1,
+             "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 1, "mode": "f_trig"},
+        ]
+        logic = ControlLogic([], buffers, edge_triggers=triggers)
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0)
+        buffers[1][0] = 0b11
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0b01)
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0)
+        buffers[1][0] = 0
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0b10)
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0)
+
+        buffers[1][0] = 0b11
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0b01)
+        logic.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0)
+        retained = logic.export_state()
+        restored = ControlLogic([], buffers, edge_triggers=triggers, retained_state=retained)
+        restored.apply()
+        self.assertEqual(buffers[1][1] & 0b11, 0)
+
     def test_sr_latch_sets_holds_and_reset_dominates(self):
         buffers = {1: bytearray(3)}
         latch = {"name": "motor memory", "set_db": 1, "set_byte_offset": 0, "set_bit_offset": 0,
@@ -247,6 +391,19 @@ class ControlLogicTests(unittest.TestCase):
                  "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0}
         logic = ControlLogic([], buffers, latches=[latch])
         for inputs, expected in ((0, False), (1, True), (0, True), (2, False), (3, False), (1, True)):
+            with self.subTest(inputs=inputs):
+                buffers[1][0] = inputs
+                logic.apply()
+                self.assertEqual(bool(buffers[1][1] & 1), expected)
+
+    def test_rs_latch_sets_holds_and_set_dominates(self):
+        buffers = {1: bytearray(3)}
+        latch = {"name": "motor memory", "set_db": 1, "set_byte_offset": 0, "set_bit_offset": 0,
+                 "reset_db": 1, "reset_byte_offset": 0, "reset_bit_offset": 1,
+                 "output_db": 1, "output_byte_offset": 1, "output_bit_offset": 0,
+                 "priority": "set"}
+        logic = ControlLogic([], buffers, latches=[latch])
+        for inputs, expected in ((0, False), (1, True), (0, True), (2, False), (3, True), (2, False), (1, True)):
             with self.subTest(inputs=inputs):
                 buffers[1][0] = inputs
                 logic.apply()
@@ -266,12 +423,24 @@ class ControlLogicTests(unittest.TestCase):
         self.assertEqual(PLCConfig.model_validate(config).boolean_logic[0].operator, "and")
         nc_config = dict(config, boolean_logic=[dict(config["boolean_logic"][0], input_b_negated=True)])
         self.assertTrue(PLCConfig.model_validate(nc_config).boolean_logic[0].input_b_negated)
+        edge_config = dict(config, boolean_logic=[], edge_triggers=[{"name": "rise", "input_db": 1,
+                           "input_byte_offset": 0, "input_bit_offset": 0, "output_db": 1,
+                           "output_byte_offset": 0, "output_bit_offset": 2, "mode": "r_trig"}])
+        self.assertEqual(PLCConfig.model_validate(edge_config).edge_triggers[0].mode, "r_trig")
+        with self.assertRaises(ValueError):
+            PLCConfig.model_validate(dict(edge_config, edge_triggers=[dict(edge_config["edge_triggers"][0], mode="both")]))
         latch_config = dict(config, boolean_logic=[], latches=[{"name": "sr", "set_db": 1, "set_byte_offset": 0,
                                                 "set_bit_offset": 0, "reset_db": 1,
                                                 "reset_byte_offset": 0, "reset_bit_offset": 1,
                                                 "output_db": 1, "output_byte_offset": 0,
                                                 "output_bit_offset": 2}])
         self.assertEqual(len(PLCConfig.model_validate(latch_config).latches), 1)
+        self.assertEqual(PLCConfig.model_validate(latch_config).latches[0].priority, "reset")
+        set_priority_config = dict(latch_config, latches=[dict(latch_config["latches"][0], priority="set")])
+        self.assertEqual(PLCConfig.model_validate(set_priority_config).latches[0].priority, "set")
+        invalid_priority = dict(latch_config, latches=[dict(latch_config["latches"][0], priority="both")])
+        with self.assertRaises(ValueError):
+            PLCConfig.model_validate(invalid_priority)
         invalid_latch = dict(latch_config, latches=[dict(latch_config["latches"][0], reset_bit_offset=0)])
         with self.assertRaisesRegex(ValueError, "distinct set and reset inputs"):
             PLCConfig.model_validate(invalid_latch)
@@ -281,6 +450,30 @@ class ControlLogicTests(unittest.TestCase):
         invalid = dict(config, boolean_logic=[dict(config["boolean_logic"][0], input_b_bit_offset=0)])
         with self.assertRaisesRegex(ValueError, "distinct input addresses"):
             PLCConfig.model_validate(invalid)
+        multi_config = {**config,
+                        "components": [*config["components"][:2],
+                                      {"type": "digital_input", "name": "c", "db": 1, "byte_offset": 0, "bit_offset": 2},
+                                      {"type": "valve", "name": "v", "db": 1, "byte_offset": 0, "bit_offset": 3}],
+                        "boolean_logic": [{**config["boolean_logic"][0], "output_bit_offset": 3,
+                                           "extra_inputs": [{"db": 1, "byte_offset": 0, "bit_offset": 2}]}]}
+        self.assertEqual(len(PLCConfig.model_validate(multi_config).boolean_logic[0].extra_inputs), 1)
+        branch_config = {**multi_config, "boolean_logic": [{**multi_config["boolean_logic"][0],
+                          "parallel_branches": [{"contacts": [
+                              {"db": 1, "byte_offset": 0, "bit_offset": 0},
+                              {"db": 1, "byte_offset": 0, "bit_offset": 1}]}]}]}
+        self.assertEqual(len(PLCConfig.model_validate(branch_config).boolean_logic[0].parallel_branches), 1)
+        with self.assertRaisesRegex(ValueError, "parallel branches require AND"):
+            PLCConfig.model_validate({**branch_config, "boolean_logic": [{**branch_config["boolean_logic"][0], "operator": "or"}]})
+        duplicate_branch_contact = {**branch_config, "boolean_logic": [{**branch_config["boolean_logic"][0],
+                                    "parallel_branches": [{"contacts": [
+                                        {"db": 1, "byte_offset": 0, "bit_offset": 2},
+                                        {"db": 1, "byte_offset": 0, "bit_offset": 2}]}]}]}
+        with self.assertRaisesRegex(ValueError, "distinct input addresses"):
+            PLCConfig.model_validate(duplicate_branch_contact)
+        repeated_contact = {**multi_config, "boolean_logic": [{**multi_config["boolean_logic"][0],
+                            "extra_inputs": [{"db": 1, "byte_offset": 0, "bit_offset": 1}]}]}
+        with self.assertRaisesRegex(ValueError, "distinct input addresses"):
+            PLCConfig.model_validate(repeated_contact)
         invalid = dict(config, boolean_logic=[dict(config["boolean_logic"][0], input_a_byte_offset=8)])
         with self.assertRaisesRegex(ValueError, "exceeds db_size"):
             PLCConfig.model_validate(invalid)
@@ -393,7 +586,9 @@ class ControlLogicTests(unittest.TestCase):
         self.assertEqual(PLCConfig.model_validate(base).timers[0].preset_ms, 750)
         tof_config = {**base, "timers": [{**base["timers"][0], "mode": "tof"}]}
         self.assertEqual(PLCConfig.model_validate(tof_config).timers[0].mode, "tof")
-        invalid_mode = {**base, "timers": [{**base["timers"][0], "mode": "tp"}]}
+        tp_config = {**base, "timers": [{**base["timers"][0], "mode": "tp"}]}
+        self.assertEqual(PLCConfig.model_validate(tp_config).timers[0].mode, "tp")
+        invalid_mode = {**base, "timers": [{**base["timers"][0], "mode": "tpulse"}]}
         with self.assertRaises(ValueError):
             PLCConfig.model_validate(invalid_mode)
         for change in (

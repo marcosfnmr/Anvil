@@ -69,6 +69,22 @@ class MissingNodeRuntimeManager(FakeRuntimeManager):
         return {"scenario_id": scenario_id, "status": "stopped", "containers": []}
 
 
+class IntentionallyDestroyedNodeRuntimeManager(FakeRuntimeManager):
+    def status(self, scenario_id: str) -> dict:
+        return {"scenario_id": scenario_id, "status": "partial", "containers": [
+            {"node_id": "plc-1", "name": "PLC 1", "status": "missing", "runtime_kind": "container"},
+            {"node_id": "plc-2", "name": "PLC 2", "status": "running"},
+        ]}
+
+
+class TemporarilyUnavailableNodeRecoveryManager(IntentionallyDestroyedNodeRuntimeManager):
+    def recover_node_operation(self, scenario_id: str, runtime_device: dict, action: str,
+                               precondition: dict | None = None) -> dict:
+        del scenario_id, runtime_device, action, precondition
+        from services.docker_manager import DockerManagerError
+        raise DockerManagerError("Docker daemon temporarily unavailable")
+
+
 class NetworkRecoveryRuntimeManager(FakeRuntimeManager):
     def __init__(self) -> None:
         super().__init__()
@@ -86,6 +102,19 @@ class NetworkRecoveryRuntimeManager(FakeRuntimeManager):
     def has_managed_scenario_network(self, scenario_id: str) -> bool:
         del scenario_id
         return False
+
+
+class CollidingNetworkRuntimeManager(NetworkRecoveryRuntimeManager):
+    def ensure_managed_scenario_networks(self, scenario_id: str, subnet: str,
+                                         runtime_devices: list[dict]) -> list[str]:
+        del scenario_id, subnet, runtime_devices
+        from services.docker_manager import DockerManagerError
+        raise DockerManagerError(
+            "A network with the required scenario name exists outside this scenario; it has been preserved"
+        )
+
+    def status(self, scenario_id: str) -> dict:
+        return {"scenario_id": scenario_id, "status": "stopped", "containers": []}
 
 
 class RecoverableNodeRuntimeManager(FakeRuntimeManager):
@@ -165,6 +194,39 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result["networks_restored"], 1)
         self.assertEqual(len(audits), 1)
         self.assertEqual(json.loads(audits[0].details_json), {"zone_ids": ["control"]})
+
+    def test_network_recovery_collision_updates_status_and_audits_once_until_recovered(self) -> None:
+        record = ScenarioRecord(
+            id="scenario-network-collision", name="network collision",
+            network_json='{"subnet":"172.30.49.0/24"}', devices_json="[]",
+            runtime_devices_json=json.dumps([{"node_id": "plc-1", "name": "PLC 1", "device_type": "plc-s7"}]),
+            status="running",
+        )
+        manager = CollidingNetworkRuntimeManager()
+        with Session(self.engine) as session:
+            session.add(record)
+            session.commit()
+            first = reconcile_runtime(session, manager)
+            session.refresh(record)
+            first_status = record.status
+            second = reconcile_runtime(session, manager)
+            events = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == record.id,
+                ScenarioAuditEvent.event_type == "scenario.network_recovery_failed",
+            )).all()
+            status_events = session.exec(select(ScenarioAuditEvent).where(
+                ScenarioAuditEvent.scenario_id == record.id,
+                ScenarioAuditEvent.event_type == "scenario.status_changed",
+            )).all()
+
+        self.assertEqual(first_status, "error")
+        self.assertEqual(record.status, "error")
+        self.assertEqual(first["updated"], 1)
+        self.assertEqual(second["updated"], 0)
+        self.assertEqual(len(events), 1, "the scheduler must not spam identical errors on every retry")
+        self.assertIn("outside this scenario", json.loads(events[0].details_json)["error"])
+        self.assertEqual(len(status_events), 1)
+        self.assertEqual(json.loads(status_events[0].details_json)["previous"], "running")
 
     def test_active_intent_survives_status_api_error_after_total_network_loss(self) -> None:
         from services.audit import record_audit_event
@@ -315,6 +377,87 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(recovery_manager.recovered, [
             ("scenario-auto-recovery", "plc-1", "recreate"),
         ])
+
+    def test_operator_destroyed_node_is_not_automatically_recreated(self) -> None:
+        record = ScenarioRecord(
+            id="scenario-intentional-destroy", name="intentional destroy",
+            network_json='{"subnet":"172.30.58.0/24"}', devices_json="[]",
+            runtime_devices_json=json.dumps([
+                {"node_id": "plc-1", "name": "PLC 1", "device_type": "plc-s7"},
+                {"node_id": "plc-2", "name": "PLC 2", "device_type": "plc-s7"},
+            ]), status="partial",
+        )
+        destroyed = ScenarioNodeOperation(
+            scenario_id=record.id, node_id="plc-1", action="destroy", source="api",
+            status="completed",
+        )
+        with Session(self.engine) as session:
+            session.add(record)
+            session.add(destroyed)
+            session.commit()
+            reconcile_runtime(session, IntentionallyDestroyedNodeRuntimeManager())
+            scheduled = session.exec(select(ScenarioNodeOperation).where(
+                ScenarioNodeOperation.scenario_id == record.id,
+                ScenarioNodeOperation.source == "runtime-reconciler",
+                ScenarioNodeOperation.action == "recreate",
+            )).all()
+
+        self.assertEqual(scheduled, [])
+
+    def test_pending_operator_destroy_is_not_auto_recreated_while_recovery_retries(self) -> None:
+        record = ScenarioRecord(
+            id="scenario-pending-destroy", name="pending destroy",
+            network_json='{"subnet":"172.30.57.0/24"}', devices_json="[]",
+            runtime_devices_json=json.dumps([
+                {"node_id": "plc-1", "name": "PLC 1", "device_type": "plc-s7"},
+                {"node_id": "plc-2", "name": "PLC 2", "device_type": "plc-s7"},
+            ]), status="partial",
+        )
+        destroy = ScenarioNodeOperation(
+            scenario_id=record.id, node_id="plc-1", action="destroy", source="api",
+            status="pending",
+        )
+        with Session(self.engine) as session:
+            session.add(record)
+            session.add(destroy)
+            session.commit()
+            result = reconcile_runtime(session, TemporarilyUnavailableNodeRecoveryManager())
+            operations = session.exec(select(ScenarioNodeOperation).where(
+                ScenarioNodeOperation.scenario_id == record.id,
+                ScenarioNodeOperation.source == "runtime-reconciler",
+                ScenarioNodeOperation.action == "recreate",
+            )).all()
+
+        self.assertEqual(result["node_operation_recovery_errors"], 1)
+        self.assertEqual(operations, [])
+
+    def test_pending_node_operation_is_cancelled_after_scenario_stop(self) -> None:
+        record = ScenarioRecord(
+            id="scenario-stop-cancels-node-operation", name="stopped before replay",
+            network_json='{"subnet":"172.30.56.0/24"}', devices_json="[]",
+            runtime_devices_json=json.dumps([
+                {"node_id": "plc-1", "name": "PLC 1", "device_type": "plc-s7"},
+            ]), status="stopped",
+        )
+        pending = ScenarioNodeOperation(
+            scenario_id=record.id, node_id="plc-1", action="start", source="api",
+            status="pending",
+        )
+        with Session(self.engine) as session:
+            session.add(record)
+            session.add(pending)
+            session.commit()
+            operation_id = pending.id
+
+        manager = FakeRuntimeManager()
+        result = recover_pending_node_operations(self.engine, manager)
+        with Session(self.engine) as session:
+            recovered = session.get(ScenarioNodeOperation, operation_id)
+
+        self.assertEqual(result, {"recovered": 0, "failed": 0, "errors": []})
+        self.assertEqual(recovered.status, "cancelled")
+        self.assertIn("Scenario was stopped", recovered.last_error)
+        self.assertEqual(manager.stopped, [])
 
     def test_missing_container_recovery_intent_is_not_scheduled_during_active_lifecycle(self) -> None:
         record = ScenarioRecord(

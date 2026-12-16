@@ -61,7 +61,8 @@ class ProtocolCaptureTests(unittest.TestCase):
         self.assertEqual(len(events), 2)
         self.assertIn("operation=write", events[0]["line"])
         self.assertIn("result=error", events[1]["line"])
-        self.assertNotIn("42", events[0]["line"])
+        self.assertNotIn("data=", events[0]["line"])
+        self.assertNotIn("value=", events[0]["line"])
         queue.close()
 
     def test_ignores_non_db_and_bounds_history(self) -> None:

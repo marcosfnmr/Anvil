@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi.encoders import jsonable_encoder
-from sqlmodel import Session, select
+from sqlmodel import Session, desc, select
 
 from devices import DEVICE_REGISTRY
 from models.audit import ScenarioAuditEvent
@@ -79,6 +79,45 @@ def _has_active_runtime_intent(session: Session, manager: DockerManager, record:
     return details.get("previous") in {"running", "partial"}
 
 
+def _record_network_recovery_failure(session: Session, scenario_id: str, error: DockerManagerError) -> None:
+    """Audit a continuous failure once; a later successful recovery resets the deduplication."""
+    latest = session.exec(
+        select(ScenarioAuditEvent)
+        .where(ScenarioAuditEvent.scenario_id == scenario_id,
+               ScenarioAuditEvent.event_type.in_((
+                   "scenario.network_recovery_failed", "scenario.networks_recovered",
+               )))
+        .order_by(ScenarioAuditEvent.id.desc())
+        .limit(1)
+    ).first()
+    message = str(error)[:500]
+    if latest is not None and latest.event_type == "scenario.network_recovery_failed":
+        try:
+            previous = json.loads(latest.details_json or "{}").get("error")
+        except (TypeError, json.JSONDecodeError):
+            previous = None
+        if previous == message:
+            return
+    record_audit_event(session, scenario_id, "scenario.network_recovery_failed", {
+        "error": message,
+    }, actor="runtime-reconciler", commit=False)
+
+
+def _node_has_intentional_destroy(session: Session, scenario_id: str, node_id: str) -> bool:
+    """Keep a node absent until an explicit restore or full deployment succeeds."""
+    latest_intent = session.exec(
+        select(ScenarioNodeOperation)
+        .where(ScenarioNodeOperation.scenario_id == scenario_id,
+               ScenarioNodeOperation.node_id == node_id,
+               ScenarioNodeOperation.source == "api",
+               ScenarioNodeOperation.status.in_(("pending", "completed")),
+               ScenarioNodeOperation.action.in_(("destroy", "recreate", "start", "restart")))
+        .order_by(desc(ScenarioNodeOperation.updated_at), desc(ScenarioNodeOperation.id))
+        .limit(1)
+    ).first()
+    return latest_intent is not None and latest_intent.action == "destroy"
+
+
 def recover_pending_node_operations(engine, manager: DockerManager, *, limit: int = 100) -> dict[str, Any]:
     """Replay durable node-operation intents after the originating worker exits."""
     recovered = 0
@@ -130,7 +169,7 @@ def recover_pending_node_operations(engine, manager: DockerManager, *, limit: in
                 source = operation.source
                 precondition = json.loads(operation.precondition_json or "{}")
             try:
-                if action in {"start", "stop", "restart", "recreate"}:
+                if action in {"start", "stop", "restart", "recreate", "destroy"}:
                     flush_protocol_traces_best_effort(
                         engine, manager=manager, scenario_id=scenario_id, target_node_id=node_id,
                     )
@@ -139,14 +178,16 @@ def recover_pending_node_operations(engine, manager: DockerManager, *, limit: in
                 )
             except DockerManagerError as error:
                 message = str(error)
-                if "Expected one managed container" in message or "Stored node operation is invalid" in message:
+                if ("Expected one managed container" in message
+                        or "Stored node operation is invalid" in message
+                        or "Network resource nodes cannot be destroyed independently" in message):
                     mark_node_operation_terminal(engine, operation_id, "failed", message)
                 else:
                     mark_node_operation_retryable(engine, operation_id, message)
                 failed += 1
                 errors.append(f"{operation_id}: {error}")
                 continue
-            if action in {"start", "stop", "restart", "recreate"}:
+            if action in {"start", "stop", "restart", "recreate", "destroy"}:
                 flush_protocol_traces_best_effort(
                     engine, manager=manager, scenario_id=scenario_id, target_node_id=node_id,
                 )
@@ -246,6 +287,29 @@ def reconcile_runtime(
                 )
             except DockerManagerError as error:
                 errors.append(f"{record.id}: {error}")
+                previous_status = record.status
+                _record_network_recovery_failure(session, record.id, error)
+                try:
+                    runtime = manager.status(record.id)
+                    runtime = include_missing_runtime_nodes(
+                        runtime, planned_devices, record.status, reconcile_deploying=True,
+                    )
+                    next_status = runtime.get("status")
+                    if next_status in {"running", "partial", "error", "paused", "stopped"}:
+                        if previous_status != next_status:
+                            record.status = next_status
+                            session.add(record)
+                            record_audit_event(session, record.id, "scenario.status_changed", {
+                                "previous": previous_status, "current": next_status,
+                                "reason": "runtime_recovery_failed",
+                            }, actor="runtime-reconciler", commit=False)
+                            updated += 1
+                        record_node_runtime_transitions(
+                            session, record.id, runtime.get("containers", []), next_status,
+                        )
+                except DockerManagerError as status_error:
+                    errors.append(f"{record.id}: runtime status unavailable after recovery failure: {status_error}")
+                session.commit()
                 continue
 
             missing_containers = {
@@ -260,6 +324,8 @@ def reconcile_runtime(
                 for device in planned_devices:
                     node_id = device.get("node_id")
                     if node_id not in missing_containers:
+                        continue
+                    if _node_has_intentional_destroy(session, record.id, node_id):
                         continue
                     adapter = DEVICE_REGISTRY.get(device.get("device_type"))
                     if adapter is not None and getattr(adapter, "network_resource", False):

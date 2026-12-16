@@ -64,6 +64,7 @@ class EvidenceBundleCliTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("audit/", b"")
                 archive.writestr("manifest.json", json.dumps({
+                    "format": "anvil-scenario-evidence", "schema_version": 1,
                     "integrity": {"algorithm": "sha256", "files": []},
                 }))
             self.assertEqual(verify_file(path)["error"], "unsafe_archive_path")
@@ -73,6 +74,7 @@ class EvidenceBundleCliTests(unittest.TestCase):
             with zipfile.ZipFile(output, "w") as target:
                 target.writestr("audit/events.jsonl", b"audit evidence")
                 target.writestr("manifest.json", json.dumps({
+                    "format": "anvil-scenario-evidence", "schema_version": 1,
                     "integrity": {"algorithm": "sha256", "files": [
                         {"path": "audit/events.jsonl", "bytes": True,
                          "sha256": hashlib.sha256(b"audit evidence").hexdigest()}
@@ -90,6 +92,32 @@ class EvidenceBundleCliTests(unittest.TestCase):
             result = verify_file(path)
             self.assertFalse(result["valid"])
             self.assertEqual(result["error"], "file_integrity_mismatch")
+
+    def test_offline_verifier_rejects_duplicate_manifest_keys_and_unsupported_schema(self) -> None:
+        payload = b"audit evidence"
+        digest = hashlib.sha256(payload).hexdigest()
+        duplicate_manifest = (
+            '{"format":"anvil-scenario-evidence","schema_version":1,'
+            '"schema_version":1,"integrity":{"algorithm":"sha256","files":['
+            f'{{"path":"audit/events.jsonl","bytes":{len(payload)},"sha256":"{digest}"}}]}}'
+        )
+        unsupported_manifest = json.dumps({
+            "format": "anvil-scenario-evidence", "schema_version": 999,
+            "integrity": {"algorithm": "sha256", "files": [
+                {"path": "audit/events.jsonl", "bytes": len(payload), "sha256": digest}
+            ]},
+        })
+        for manifest_payload, expected_error in (
+            (duplicate_manifest, "invalid_manifest"),
+            (unsupported_manifest, "unsupported_manifest"),
+        ):
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w") as archive:
+                archive.writestr("audit/events.jsonl", payload)
+                archive.writestr("manifest.json", manifest_payload)
+            result = verify_file_from_bytes(output.getvalue())
+            self.assertFalse(result["valid"])
+            self.assertEqual(result["error"], expected_error)
 
     def test_cli_can_check_a_manifest_hash_kept_outside_the_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

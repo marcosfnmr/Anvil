@@ -9,8 +9,10 @@ import uuid
 import docker
 
 
-def collect_samples(client: docker.DockerClient, image: str) -> list[float]:
+def collect_samples(client: docker.DockerClient, image: str) -> dict[int, float]:
     config = {
+        "contract_version": 2,
+        "cycle_ms": 100,
         "objects": [{
             "object_id": "pressure", "type": "analog_sensor", "name": "Pressure",
             "min_value": 0, "max_value": 100,
@@ -40,13 +42,18 @@ def sample():
     request = urllib.request.Request(base + "/exchange", data=payload,
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=2) as response:
-        return json.load(response)["inputs"]["pressure-reading"]
+        frame = json.load(response)
+        return frame["generation"], frame["inputs"]["pressure-reading"]
 deadline = time.monotonic() + 15
 while True:
     try:
         if not ready():
             raise OSError("field runtime is not ready")
-        values = [sample() for _ in range(6)]
+        values = {}
+        while len(values) < 8:
+            generation, value = sample()
+            values[generation] = value
+            time.sleep(.01)
         print(json.dumps(values))
         break
     except OSError:
@@ -71,13 +78,17 @@ def main() -> int:
     try:
         first = collect_samples(client, args.image)
         second = collect_samples(client, args.image)
-        if len(first) != 6 or len(set(first)) < 2:
-            raise AssertionError(f"configured noise did not produce varied samples: {first}")
-        if any(not 0 <= value <= 100 for value in first):
-            raise AssertionError(f"seeded samples escaped the configured sensor range: {first}")
-        if first != second:
-            raise AssertionError(f"seeded sensor sequences differ across containers: {first} != {second}")
-        print(f"PASS: seeded sensor sequence repeats across isolated containers: {first}")
+        common_generations = sorted(first.keys() & second.keys())
+        if len(common_generations) < 6:
+            raise AssertionError(f"too few matching process generations: {first} != {second}")
+        values = [first[generation] for generation in common_generations]
+        if len(set(values)) < 2:
+            raise AssertionError(f"configured noise did not produce varied samples: {values}")
+        if any(not 0 <= value <= 100 for value in values):
+            raise AssertionError(f"seeded samples escaped the configured sensor range: {values}")
+        if any(first[generation] != second[generation] for generation in common_generations):
+            raise AssertionError(f"seeded samples differ for matching generations: {first} != {second}")
+        print(f"PASS: seeded samples repeat for matching process generations: {common_generations}")
         return 0
     finally:
         client.close()

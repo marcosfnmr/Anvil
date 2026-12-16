@@ -139,7 +139,8 @@ class VirtualOperationsApiTests(unittest.TestCase):
         self.assertEqual(point["access"], "read")
 
     @patch("routes.plc_operations.hmi_operation")
-    def test_hmi_owned_alarm_uses_protocol_reads_persists_ack_and_records_transitions(self, read_values: object) -> None:
+    @patch("routes.plc_operations.read_field_process_quality")
+    def test_hmi_owned_alarm_uses_protocol_reads_persists_ack_and_records_transitions(self, read_quality: object, read_values: object) -> None:
         created = self.client.post("/api/scenarios", json={
             "name": "HMI-owned alarm", "network": {"subnet": "172.30.10.0/24"},
             "devices": [
@@ -153,6 +154,9 @@ class VirtualOperationsApiTests(unittest.TestCase):
         self.assertEqual(created.status_code, 201, created.text)
         scenario_id = created.json()["id"]
         self.assertEqual(self.client.post(f"/api/scenarios/{scenario_id}/deploy").status_code, 200)
+        read_quality.side_effect = [
+            {"DB1.DBD0": "good"}, {"DB1.DBD0": "fault"}, {"DB1.DBD0": "good"},
+        ]
         read_values.return_value = [{"node_id": "plc", "address": "DB1.DBD0", "value": 12.0,
                                      "data_type": "REAL", "component_name": "Level"}]
 
@@ -176,6 +180,9 @@ class VirtualOperationsApiTests(unittest.TestCase):
         self.assertTrue(stale_alarm["active"])
         self.assertTrue(stale_alarm["stale"])
         self.assertTrue(stale_alarm["acknowledged"])
+        stale_point = next(item for item in stale.json()["values"] if item["address"] == "DB1.DBD0")
+        self.assertEqual(stale_point["process_quality"], "fault")
+        self.assertEqual(stale_point["quality"], "fault")
         clear_alarm = next(item for item in cleared.json()["alarms"] if item.get("hmi_owned"))
         self.assertFalse(clear_alarm["active"])
         self.assertEqual([item["transition"] for item in cleared.json()["alarm_history"]], ["activated", "cleared"])

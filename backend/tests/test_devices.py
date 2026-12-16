@@ -16,18 +16,24 @@ from devices import DEVICE_REGISTRY, list_device_catalog, register_device, unreg
 from devices.base import Device  # noqa: E402
 from devices.protocol_ingress import ProtocolIngressDevice  # noqa: E402
 from devices.scada import ScadaDevice  # noqa: E402
+from devices.protocols import (  # noqa: E402
+    PROTOCOL_REGISTRY,
+    ProtocolDescriptor,
+    register_protocol,
+    unregister_protocol,
+)
 from pydantic import BaseModel  # noqa: E402
 from models.scenario import DeviceInput  # noqa: E402
 
 
 class FieldRuntimeDeviceTests(unittest.TestCase):
     def test_container_healthcheck_requires_the_declared_contract_version(self) -> None:
-        runtime = {"node_id": "__anvil_field__", "config": {"contract_version": 1}}
+        runtime = {"node_id": "__anvil_field__", "config": {"contract_version": 2}}
         config = FieldRuntime().build_container_config("scenario", runtime)
         check = config["healthcheck"]
         self.assertEqual(check["test"][0:2], ["CMD", "python"])
         self.assertIn("/capabilities", check["test"][-1])
-        self.assertIn("contract_version')==1", check["test"][-1])
+        self.assertIn("contract_version')==2", check["test"][-1])
         self.assertEqual(check["interval"], 5_000_000_000)
         self.assertEqual(check["timeout"], 4_000_000_000)
         self.assertEqual(check["retries"], 3)
@@ -67,6 +73,55 @@ class ScadaDeviceTests(unittest.TestCase):
 
 
 class DeviceRegistryContractTests(unittest.TestCase):
+    def test_adapter_protocols_must_reference_implemented_profiles(self) -> None:
+        class ExampleConfig(BaseModel):
+            value: int
+
+        class ExampleAdapter(Device):
+            label, description, icon = "Example", "Example adapter", "EX"
+            config_model = ExampleConfig
+
+            def build_runtime_device(self, device):
+                return {"config": device.config.model_dump()}
+
+            def build_container_config(self, scenario_id, runtime_device):
+                return {"name": scenario_id}
+
+        with self.assertRaisesRegex(ValueError, "unregistered protocol"):
+            register_device("unknown-protocol-test")(
+                type("UnknownProtocolAdapter", (ExampleAdapter,), {"protocols": ("vendor-bus",)})
+            )
+        self.assertNotIn("unknown-protocol-test", DEVICE_REGISTRY)
+
+        planned = ProtocolDescriptor("vendor-planned", "Vendor planned", "TCP", ("server",), "planned")
+        register_protocol(planned)
+        try:
+            with self.assertRaisesRegex(ValueError, "cannot advertise planned protocol"):
+                register_device("planned-protocol-test")(
+                    type("PlannedProtocolAdapter", (ExampleAdapter,), {"protocols": ("vendor-planned",)})
+                )
+            self.assertNotIn("planned-protocol-test", DEVICE_REGISTRY)
+            register_protocol(ProtocolDescriptor(
+                "vendor-bus", "Vendor bus", "TCP", ("server",), "implemented",
+                ("integration/vendor_bus_smoke.py",),
+            ))
+            try:
+                adapter = type("VendorProtocolAdapter", (ExampleAdapter,), {"protocols": ("vendor-bus",)})
+                register_device("vendor-protocol-test")(adapter)
+                self.assertIs(DEVICE_REGISTRY["vendor-protocol-test"], adapter)
+            finally:
+                unregister_device("vendor-protocol-test")
+                unregister_protocol("vendor-bus")
+        finally:
+            unregister_protocol("vendor-planned")
+
+    def test_protocol_registry_rejects_duplicate_and_malformed_entries(self) -> None:
+        existing = PROTOCOL_REGISTRY["s7comm"]
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            register_protocol(existing)
+        with self.assertRaisesRegex(ValueError, "Protocol ID"):
+            register_protocol(ProtocolDescriptor("Bad Protocol", "Bad", "TCP", ("server",), "implemented"))
+
     def test_registry_validates_type_names_and_adapter_catalog_flags(self) -> None:
         class ExampleConfig(BaseModel):
             value: int
@@ -185,7 +240,7 @@ class PlcS7DeviceTests(unittest.TestCase):
         self.assertEqual(output["access"], "read")
 
     def test_sr_latch_resolves_addresses_and_locks_controlled_output(self) -> None:
-        device = DeviceInput.model_validate({
+        payload = {
             "node_id": "plc-sr", "device_type": "plc-s7", "name": "PLC",
             "ip": "172.30.10.17", "config": {
                 "components": [
@@ -196,13 +251,18 @@ class PlcS7DeviceTests(unittest.TestCase):
                 "latches": [{"name": "Motor memory", "set_component": "Start",
                              "reset_component": "Stop", "output_component": "Motor"}],
             },
-        })
+        }
+        device = DeviceInput.model_validate(payload)
         runtime = PlcS7Device().build_runtime_device(device)
         latch = runtime["config"]["latches"][0]
         self.assertEqual((latch["set_byte_offset"], latch["set_bit_offset"]), (0, 0))
         self.assertEqual((latch["reset_byte_offset"], latch["reset_bit_offset"]), (0, 1))
+        self.assertNotIn("priority", latch, "legacy reset-dominant fingerprint must remain stable")
         output = next(point for point in PlcS7Device().build_io_map(runtime) if point["component_name"] == "Motor")
         self.assertEqual(output["access"], "read")
+        payload["config"]["latches"][0]["priority"] = "set"
+        set_priority_runtime = PlcS7Device().build_runtime_device(DeviceInput.model_validate(payload))
+        self.assertEqual(set_priority_runtime["config"]["latches"][0]["priority"], "set")
 
     def test_boolean_logic_resolves_two_inputs_and_protects_output(self) -> None:
         device = DeviceInput.model_validate({
@@ -227,6 +287,54 @@ class PlcS7DeviceTests(unittest.TestCase):
         self.assertEqual((rule["input_b_byte_offset"], rule["input_b_bit_offset"]), (0, 1))
         output = next(point for point in PlcS7Device().build_io_map(runtime) if point["component_name"] == "Válvula")
         self.assertEqual(output["access"], "read")
+
+    def test_iec_edge_trigger_resolves_input_and_protects_output(self) -> None:
+        device = DeviceInput.model_validate({
+            "node_id": "plc-edge", "device_type": "plc-s7", "name": "PLC", "ip": "172.30.10.35",
+            "config": {"components": [
+                {"type": "digital_input", "name": "Pulsador"},
+                {"type": "valve", "name": "Válvula"},
+            ], "edge_triggers": [{"name": "Pulso", "input_component": "Pulsador",
+                                   "output_component": "Válvula", "mode": "r_trig"}]},
+        })
+        adapter = PlcS7Device()
+        runtime = adapter.build_runtime_device(device)
+        trigger = runtime["config"]["edge_triggers"][0]
+        self.assertEqual(trigger["mode"], "r_trig")
+        self.assertEqual((trigger["input_byte_offset"], trigger["input_bit_offset"]), (0, 0))
+        self.assertEqual((trigger["output_byte_offset"], trigger["output_bit_offset"]), (0, 1))
+        output = next(point for point in adapter.build_io_map(runtime) if point["component_name"] == "Válvula")
+        self.assertEqual(output["access"], "read")
+
+    def test_boolean_logic_resolves_additional_no_nc_contacts(self) -> None:
+        payload = {"node_id": "plc-rung", "device_type": "plc-s7", "name": "PLC",
+                   "ip": "172.30.10.36", "config": {
+                       "components": [{"type": "digital_input", "name": name}
+                                      for name in ("A", "B", "C", "D")]
+                       + [{"type": "valve", "name": "Salida"}],
+                       "boolean_rules": [{"name": "Permisivos", "input_a_component": "A",
+                                          "input_b_component": "B", "input_b_negated": True,
+                                          "extra_inputs": [{"component": "C"},
+                                                           {"component": "D", "negated": True}],
+                                          "parallel_branches": [{"contacts": [
+                                              {"component": "B"}, {"component": "D", "negated": True}]}],
+                                          "operator": "and", "output_component": "Salida"}],
+                   }}
+        device = DeviceInput.model_validate(payload)
+        adapter = PlcS7Device()
+        runtime = adapter.build_runtime_device(device)
+        rung = runtime["config"]["boolean_logic"][0]
+        self.assertEqual(len(rung["extra_inputs"]), 2)
+        self.assertEqual([(item["byte_offset"], item["bit_offset"], item["negated"])
+                          for item in rung["extra_inputs"]], [(0, 2, False), (0, 3, True)])
+        branch = rung["parallel_branches"][0]["contacts"]
+        self.assertEqual([(item["byte_offset"], item["bit_offset"], item["negated"]) for item in branch],
+                         [(0, 1, False), (0, 3, True)])
+        mapped = next(item for item in adapter.build_io_map(runtime) if item["component_name"] == "Salida")
+        self.assertEqual(mapped["access"], "read")
+        payload["config"]["boolean_rules"][0]["extra_inputs"][1]["component"] = "A"
+        with self.assertRaises(ValueError):
+            DeviceInput.model_validate(payload)
 
     def test_boolean_logic_rejects_same_input_and_multiple_output_drivers(self) -> None:
         components = [
@@ -351,6 +459,21 @@ class PlcS7DeviceTests(unittest.TestCase):
 
         self.assertEqual(PlcS7Device().build_runtime_device(device)["config"]["scan_cycle_ms"], 250)
 
+    def test_s7_cpu_identity_profile_is_validated_and_passed_to_runtime(self) -> None:
+        base = {"node_id": "plc-identity", "device_type": "plc-s7", "name": "PLC",
+                "ip": "172.30.10.15", "config": {"components": []}}
+        default = DeviceInput.model_validate(base)
+        self.assertEqual(default.config.cpu_profile, "s7-315-2-pn-dp")
+        device = DeviceInput.model_validate({**base, "config": {
+            "components": [], "cpu_profile": "anvil-s7-simulator",
+        }})
+        runtime = PlcS7Device().build_runtime_device(device)
+        self.assertEqual(runtime["config"]["cpu_profile"], "anvil-s7-simulator")
+        with self.assertRaises(ValueError):
+            DeviceInput.model_validate({**base, "config": {
+                "components": [], "cpu_profile": "unknown-cpu",
+            }})
+
     def test_scan_cycle_rejects_invalid_values(self) -> None:
         for value in (9, 5001, True, 100.5):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -358,6 +481,16 @@ class PlcS7DeviceTests(unittest.TestCase):
                     "node_id": "plc-cycle", "device_type": "plc-s7", "name": "PLC",
                     "ip": "172.30.10.15", "config": {"scan_cycle_ms": value, "components": []},
                 })
+
+    def test_s7_scan_jitter_configuration_reaches_runtime(self) -> None:
+        payload = {"node_id": "plc-scan-jitter", "device_type": "plc-s7", "name": "PLC",
+                   "ip": "172.30.10.21", "config": {"components": [], "scan_cycle_ms": 250,
+                   "scan_jitter_ms": 80, "scan_jitter_distribution": "normal", "scan_jitter_seed": 41}}
+        device = DeviceInput.model_validate(payload)
+        runtime = PlcS7Device().build_runtime_device(device)
+        self.assertEqual((runtime["config"]["scan_jitter_ms"],
+                          runtime["config"]["scan_jitter_distribution"],
+                          runtime["config"]["scan_jitter_seed"]), (80, "normal", 41))
 
     def test_s7_response_delay_is_bounded_and_strict_integer(self):
         base={"node_id":"plc-latency","device_type":"plc-s7","name":"PLC","ip":"172.30.10.19","config":{"components":[]}}
@@ -651,6 +784,52 @@ class PlcS7DeviceTests(unittest.TestCase):
             {"components": [{"type": "io_channel", "name": "Odd REAL", "data_type": "REAL", "byte_offset": 1}]},
             {"components": [{"type": "io_channel", "name": "Bit without byte", "bit_offset": 2}]},
             {"db_size": 8, "components": [{"type": "io_channel", "name": "Out of range", "byte_offset": 8}]},
+        )
+        for config in invalid_configs:
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                DeviceInput.model_validate({**base, "config": config})
+
+    def test_legacy_s7_components_accept_explicit_offsets_and_keep_auto_defaults(self):
+        device = DeviceInput.model_validate({
+            "node_id": "plc-legacy-explicit", "device_type": "plc-s7", "name": "PLC",
+            "ip": "172.30.10.29", "config": {"components": [
+                {"type": "valve", "name": "Valve", "byte_offset": 2, "bit_offset": 3},
+                {"type": "motor", "name": "Motor"},
+                {"type": "analog_sensor", "name": "Pressure", "byte_offset": 8},
+                {"type": "pump", "name": "Pump", "byte_offset": 12},
+                {"type": "remote_input", "name": "Remote bool", "data_type": "BOOL",
+                 "byte_offset": 4, "bit_offset": 5, "source_node_id": "plc-source",
+                 "source_address": "DB1.DBX0.0"},
+                {"type": "remote_input", "name": "Remote real", "data_type": "REAL",
+                 "byte_offset": 20, "source_node_id": "plc-source",
+                 "source_address": "DB1.DBD2"},
+            ]},
+        })
+        runtime = PlcS7Device().build_runtime_device(device)
+        points = {(point["component_type"], point["component_name"]): point
+                  for point in PlcS7Device().build_io_map(runtime)}
+        self.assertEqual(points[("valve", "Valve")]["address"], "DB1.DBX2.3")
+        self.assertEqual(points[("motor", "Motor")]["address"], "DB1.DBX2.4")
+        self.assertEqual(points[("analog_sensor", "Pressure")]["address"], "DB1.DBD8")
+        self.assertEqual(points[("pump_command", "Pump")]["address"], "DB1.DBX12.0")
+        self.assertEqual(points[("pump_flow", "Pump")]["address"], "DB1.DBD14")
+        self.assertEqual(points[("remote_input", "Remote bool")]["address"], "DB1.DBX4.5")
+        self.assertEqual(points[("remote_input", "Remote real")]["address"], "DB1.DBD20")
+
+    def test_legacy_s7_explicit_offsets_reject_overlap_alignment_and_invalid_bits(self):
+        base = {"node_id": "plc-legacy-invalid", "device_type": "plc-s7", "name": "PLC",
+                "ip": "172.30.10.30"}
+        invalid_configs = (
+            {"components": [{"type": "valve", "name": "Valve", "bit_offset": 2}]},
+            {"components": [{"type": "valve", "name": "Valve", "byte_offset": 0, "bit_offset": 0},
+                            {"type": "io_channel", "name": "Collision", "byte_offset": 0, "bit_offset": 0}]},
+            {"components": [{"type": "analog_sensor", "name": "Sensor", "byte_offset": 1}]},
+            {"components": [{"type": "pump", "name": "Pump", "byte_offset": 3}]},
+            {"components": [{"type": "remote_input", "name": "Remote", "data_type": "REAL",
+                              "byte_offset": 4, "bit_offset": 1, "source_node_id": "plc-source",
+                              "source_address": "DB1.DBD0"}]},
+            {"db_size": 8, "components": [{"type": "analog_sensor", "name": "Out of range",
+                                             "byte_offset": 6}]},
         )
         for config in invalid_configs:
             with self.subTest(config=config), self.assertRaises(ValueError):

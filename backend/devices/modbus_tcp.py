@@ -27,7 +27,7 @@ class ModbusTcpDevice(Device):
     config_model = ModbusTcpConfigInput
     protocols = ("modbus-tcp", "modbus-rtu-virtual")
     capabilities = ("server", "coils", "discrete-inputs", "holding-registers", "input-registers", "optional-host-forwarding")
-    component_types = frozenset({"coil", "holding_register", "input_register"})
+    component_types = frozenset({"coil", "discrete_input", "holding_register", "input_register"})
 
     @classmethod
     def external_port(cls, config: Any) -> int:

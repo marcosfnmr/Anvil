@@ -11,7 +11,7 @@ function uniqueNodeId(index) {
 registerNodeType("plc-s7", {
   label: "PLC Siemens S7",
   shortLabel: "PLC S7",
-  description: "Servidor S7 parametrizable",
+  description: "Ejecuta lógica simulada y expone señales mediante el protocolo S7.",
   icon: "S7",
   className: "node-plc-s7",
 
@@ -26,6 +26,7 @@ registerNodeType("plc-s7", {
       config: {
         rack: 0,
         slot: 1,
+        cpu_profile: "s7-315-2-pn-dp",
         db_size: 32,
         scan_cycle_ms: 100,
         retain_logic_state: false,
@@ -37,6 +38,7 @@ registerNodeType("plc-s7", {
         components: [],
         control_rules: [],
         boolean_rules: [],
+        edge_triggers: [],
         latches: [],
         counters: [],
         sequences: [],
@@ -46,7 +48,7 @@ registerNodeType("plc-s7", {
 
   render(data) {
     const componentCount = data.config?.components?.length || 0;
-    const logicCount = (data.config?.control_rules?.length || 0) + (data.config?.boolean_rules?.length || 0) + (data.config?.timers?.length || 0) + (data.config?.latches?.length || 0) + (data.config?.counters?.length || 0) + (data.config?.sequences?.length || 0);
+    const logicCount = (data.config?.control_rules?.length || 0) + (data.config?.boolean_rules?.length || 0) + (data.config?.edge_triggers?.length || 0) + (data.config?.timers?.length || 0) + (data.config?.latches?.length || 0) + (data.config?.counters?.length || 0) + (data.config?.sequences?.length || 0);
     return renderDeviceCard({
       type: "plc-s7",
       name: data.name,

@@ -3,14 +3,51 @@ from __future__ import annotations
 import tempfile
 import sys
 import unittest
+import json
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scada_history import DurableHistory
+from scada_server import annotate_field_quality, field_quality_snapshot
 
 
 class DurableHistoryTests(unittest.TestCase):
+    def test_field_quality_is_attached_to_a_sample_and_survives_durable_buffer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "links.json"
+            path.write_text(json.dumps({"DB1.DBD0": {
+                "last_success": 100.0, "stale_timeout_ms": 2000,
+                "process_quality": "fault",
+            }}))
+            target = {"field_quality_path": str(path), "field_quality_addresses": ["DB1.DBD0"]}
+            point = {"node_id": "plc", "address": "DB1.DBD0", "value": 50.0, "quality": "good"}
+            links = field_quality_snapshot(target)
+            sampled = annotate_field_quality(point, target, links, 100.25)
+            self.assertEqual(sampled["value"], 50.0)
+            self.assertEqual(sampled["communication_quality"], "good")
+            self.assertEqual(sampled["process_quality"], "fault")
+            self.assertEqual(sampled["quality"], "fault")
+
+            history = DurableHistory(str(Path(directory) / "history.sqlite3"), 10)
+            history.append({"timestamp": "sample-time", "values": [sampled]})
+            persisted = history.pending(10)["samples"][0]["values"][0]
+            self.assertEqual(persisted["quality"], "fault")
+            self.assertEqual(persisted["value"], 50.0)
+            history.close()
+
+    def test_field_quality_is_unknown_when_link_file_is_not_ready_and_stale_when_timed_out(self) -> None:
+        target = {"field_quality_path": "/not/created/quality.json",
+                  "field_quality_addresses": ["DB1.DBD0"]}
+        point = {"address": "DB1.DBD0", "value": 3.0, "quality": "good"}
+        self.assertEqual(annotate_field_quality(point, target, {}, 100)["quality"], "waiting")
+        result = annotate_field_quality(point, target, {"DB1.DBD0": {
+            "last_success": 100.0, "stale_timeout_ms": 2000, "process_quality": "good",
+        }}, 103.0)
+        self.assertEqual(result["quality"], "stale")
+        self.assertEqual(result["communication_quality"], "stale")
+
     def test_unacknowledged_samples_survive_reopen_and_ack_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "history.sqlite3")

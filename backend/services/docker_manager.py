@@ -7,6 +7,7 @@ import time
 import base64
 import hashlib
 import json
+import math
 import os
 import secrets
 import socket
@@ -26,6 +27,7 @@ from services.pcap_merge import merge_pcaps
 
 _METRICS_CACHE_TTL_SECONDS = 3.0
 _CAPTURE_IMAGE = os.environ.get("ANVIL_CAPTURE_IMAGE", "anvil/capture:dev")
+_HEALTHCHECK_TIMEOUT_SECONDS = 20.0
 
 
 def _positive_integer_setting(name: str, default: int) -> int:
@@ -39,10 +41,98 @@ def _positive_integer_setting(name: str, default: int) -> int:
     return parsed
 
 
+def _positive_float_setting(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    try:
+        parsed = float(value) if value is not None else default
+    except ValueError as error:
+        raise RuntimeError(f"{name} must be a positive finite number") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise RuntimeError(f"{name} must be a positive finite number")
+    return parsed
+
+
 _SCENARIO_MAX_NODES = _positive_integer_setting("ANVIL_SCENARIO_MAX_NODES", 64)
 _SCENARIO_MAX_MEMORY_BYTES = _positive_integer_setting("ANVIL_SCENARIO_MAX_MEMORY_BYTES", 4 * 1024**3)
 _SCENARIO_MAX_NANO_CPUS = _positive_integer_setting("ANVIL_SCENARIO_MAX_NANO_CPUS", 15_000_000_000)
+_HOST_MAX_NODES = _positive_integer_setting("ANVIL_HOST_MAX_NODES", _SCENARIO_MAX_NODES)
+_HOST_MAX_MEMORY_BYTES = _positive_integer_setting("ANVIL_HOST_MAX_MEMORY_BYTES", _SCENARIO_MAX_MEMORY_BYTES)
+_HOST_MAX_NANO_CPUS = _positive_integer_setting("ANVIL_HOST_MAX_NANO_CPUS", _SCENARIO_MAX_NANO_CPUS)
+_DEPLOY_TIMEOUT_SECONDS = _positive_float_setting("ANVIL_DEPLOY_TIMEOUT_SECONDS", 300.0)
 _CAPTURE_COMMAND = "tcpdump -i any -nn -s 128 -U -c 40000 -Z root -w /tmp/anvil-capture.pcap & child=$!; trap 'kill -INT \"$child\" 2>/dev/null; wait \"$child\"; base64 -w 0 /tmp/anvil-capture.pcap; exit 0' INT TERM; wait \"$child\"; status=$?; base64 -w 0 /tmp/anvil-capture.pcap; exit \"$status\""
+
+
+def host_resource_limits() -> tuple[int, int, int]:
+    """Return aggregate active-scenario limits (nodes, bytes, nanocpus)."""
+    return _HOST_MAX_NODES, _HOST_MAX_MEMORY_BYTES, _HOST_MAX_NANO_CPUS
+_NETWORK_ROUTE_PROBE_SCRIPT = """import json,socket,struct,sys,urllib.error,urllib.request
+protocol,host,port,config=sys.argv[1],sys.argv[2],int(sys.argv[3]),json.loads(sys.argv[4])
+if protocol=='field-http':
+ url='http://%s:%d/__anvil_diagnostic_probe__'%(host,port)
+ try:
+  r=urllib.request.urlopen(url,timeout=1.5);code=r.status;r.close()
+ except urllib.error.HTTPError as e:code=e.code
+ if code!=404:raise RuntimeError('field HTTP probe expected 404, received %s'%code)
+ print('field HTTP listener acknowledged read-only probe')
+elif protocol=='s7':
+ rack,slot=int(config.get('rack',0)),int(config.get('slot',1))
+ def exact(s,n):
+  b=b''
+  while len(b)<n:
+   x=s.recv(n-len(b))
+   if not x:raise RuntimeError('peer closed during S7 handshake')
+   b+=x
+  return b
+ def tpkt(s):
+  h=exact(s,4);n=struct.unpack('>H',h[2:4])[0]
+  if n<7 or n>4096:raise RuntimeError('invalid TPKT length')
+  return h+exact(s,n-4)
+ s=socket.create_connection((host,port),timeout=1.5);s.settimeout(1.5)
+ dst=(0x100|(rack<<5)|slot)&0xffff
+ s.sendall(b'\\x03\\x00\\x00\\x16\\x11\\xe0\\x00\\x00\\x00\\x01\\x00\\xc1\\x02'+struct.pack('>H',0x100)+b'\\xc2\\x02'+struct.pack('>H',dst)+b'\\xc0\\x01\\x0a')
+ cc=tpkt(s)
+ if len(cc)<7 or cc[5]!=0xd0:raise RuntimeError('S7 COTP connection confirm was not received')
+ s.sendall(bytes.fromhex('0300001902f08032010000000100080000f0000001000101e0'))
+ ack=tpkt(s)
+ if len(ack)<9 or ack[7]!=0x32 or ack[8]!=0x03 or b'\\xf0' not in ack:raise RuntimeError('S7 setup communication was not acknowledged')
+ s.close();print('S7 setup acknowledged')
+elif protocol=='modbus-tcp':
+ unit=int(config.get('unit_id',1))
+ if not 0<=unit<=255:raise RuntimeError('invalid Modbus unit ID')
+ def exact(s,n):
+  b=b''
+  while len(b)<n:
+   x=s.recv(n-len(b))
+   if not x:raise RuntimeError('peer closed during Modbus response')
+   b+=x
+  return b
+ s=socket.create_connection((host,port),timeout=1.5);s.settimeout(1.5)
+ tid=0xa71;s.sendall(struct.pack('>HHHBBHH',tid,0,6,unit,3,0,1))
+ head=exact(s,7);length=struct.unpack('>H',head[4:6])[0];tail=exact(s,length-1)
+ if struct.unpack('>H',head[:2])[0]!=tid or head[2:4]!=b'\\x00\\x00' or head[6]!=unit:raise RuntimeError('invalid Modbus TCP response header')
+ if not tail or tail[0] not in (3,0x83):raise RuntimeError('Modbus holding-register request was not acknowledged')
+ s.close();print('Modbus TCP request acknowledged')
+else:
+ s=socket.create_connection((host,port),timeout=1.5);s.close();print('TCP connection established')
+"""
+_FIELD_BINDING_PROBE_SCRIPT = """import json,sys,time
+expected=json.loads(sys.argv[1]);deadline=time.monotonic()+3.0;results=[]
+while True:
+ try:
+  with open('/tmp/anvil-field-links.json') as f:data=json.load(f)
+ except (OSError,ValueError):data={}
+ now=time.time();results=[]
+ for binding in expected:
+  item=data.get(binding['address'])
+  if item is None or item.get('source_node_id')!=binding['field_id'] or item.get('source_address')!=binding['field_port']:
+   results.append({'address':binding['address'],'field_id':binding['field_id'],'field_port':binding['field_port'],'status':'missing'})
+   continue
+  last=item.get('last_success');age=round((now-last)*1000) if isinstance(last,(int,float)) else None
+  results.append({'address':binding['address'],'field_id':binding['field_id'],'field_port':binding['field_port'],'status':'good' if age is not None and age<=2000 else 'stale','age_ms':age})
+ if all(item['status']=='good' for item in results) or time.monotonic()>=deadline:break
+ time.sleep(.1)
+print(json.dumps({'bindings':results},separators=(',',':')))
+"""
 
 
 def _segment_capture_command(interface: str) -> str:
@@ -118,6 +208,10 @@ def _protocol_audit_volume_name(scenario_id: str, node_id: str) -> str:
     return f"anvil-protocol-audit-{scenario_id}-{hashlib.sha256(node_id.encode()).hexdigest()[:16]}"
 
 
+def _field_quality_volume_name(scenario_id: str, node_id: str) -> str:
+    return f"anvil-field-quality-{scenario_id}-{hashlib.sha256(node_id.encode()).hexdigest()[:16]}"
+
+
 def _scenario_data_volume_labels(scenario_id: str, node_id: str, purpose: str, name: str) -> dict[str, str]:
     return {"anvil.managed": "true", "anvil.purpose": purpose,
             "anvil.scenario_id": scenario_id, "anvil.node_id": node_id,
@@ -132,7 +226,20 @@ def _docker_error_message(error: Exception) -> str:
     lowered = detail.casefold()
     guidance = (
         ("no such image", "La imagen del dispositivo no está disponible. Construye o descarga la imagen configurada y vuelve a desplegar."),
+        ("requested access to the resource is denied", "El registry denegó la descarga de la imagen. Comprueba el nombre, la etiqueta y los permisos de la cuenta autenticada."),
         ("pull access denied", "No se pudo obtener la imagen del dispositivo. Comprueba el nombre, la etiqueta y el acceso al registry."),
+        ("unauthorized: authentication required", "El registry requiere autenticación. Inicia sesión con Docker en el registry configurado y comprueba que la cuenta puede descargar esta imagen."),
+        ("no matching manifest", "La imagen no ofrece una variante para la arquitectura de este host. Comprueba la plataforma publicada o construye la imagen para la arquitectura objetivo."),
+        ("exec format error", "Docker no puede ejecutar el proceso de esta imagen en la arquitectura del host o el formato del ejecutable no es válido. Comprueba la arquitectura de la imagen y su comando de inicio; reconstruye para la plataforma objetivo si hace falta."),
+        ("invalid reference format", "La referencia de imagen no tiene un formato válido. Comprueba el nombre del repositorio, la etiqueta y la configuración de imagen del dispositivo."),
+        ("manifest unknown", "La etiqueta de imagen no existe en el registry. Comprueba el nombre y la etiqueta configurados antes de volver a desplegar."),
+        ("failed to resolve reference", "Docker no pudo resolver la referencia de imagen. Comprueba el nombre y la etiqueta y que el registry sea accesible desde el daemon."),
+        ("no space left on device", "Docker no tiene espacio disponible para completar el despliegue. Comprueba el espacio libre del host y el almacenamiento de Docker; revisa los recursos antes de eliminar nada."),
+        ("is already in use by container", "Docker ya tiene un contenedor con ese nombre. Comprueba sus etiquetas y el escenario propietario; conserva los contenedores externos y reconcilia solo recursos Anvil del mismo escenario."),
+        ("name is already in use", "El nombre solicitado ya está ocupado en Docker. Comprueba las etiquetas y la propiedad antes de actuar; no elimines recursos externos."),
+        ("invalid mount config for type bind", "El montaje de directorio configurado no es válido. Comprueba que la ruta del host exista, sea accesible para Docker y corresponda al destino esperado."),
+        ("bind source path does not exist", "La ruta de origen del montaje no existe en el host Docker. Crea o corrige la ruta configurada y vuelve a desplegar."),
+        ("invalid mount config", "Docker rechazó un volumen o montaje. Comprueba el tipo de montaje, la ruta, los permisos de acceso y las opciones de solo lectura."),
         ("port is already allocated", "El puerto solicitado ya está ocupado en el host. Libera ese puerto o configura otro puerto externo."),
         ("address already in use", "La dirección o el puerto solicitado ya está en uso. Elige una IP/puerto disponible."),
         ("pool overlaps with other one", "La subred del escenario se solapa con una red Docker existente. Configura una subred distinta."),
@@ -140,7 +247,8 @@ def _docker_error_message(error: Exception) -> str:
         ("cannot connect to the docker daemon", "No se puede contactar con Docker. Comprueba que el daemon y el gateway Docker estén activos y que DOCKER_HOST sea correcto."),
         ("permission denied", "Docker rechazó el acceso. Comprueba los permisos del socket/daemon configurado para Anvil."),
         ("network has active endpoints", "La red todavía tiene contenedores conectados. Detén o limpia primero los dispositivos que la usan."),
-        ("endpoint with name", "Ya existe un endpoint con ese nombre en la red. Detén el despliegue anterior o elimina el recurso Anvil huérfano."),
+        ("network not found", "Docker no encuentra una red requerida por el escenario. Comprueba el estado del despliegue y permite que Anvil reconcilie la red administrada del escenario."),
+        ("endpoint with name", "Ya existe un endpoint con ese nombre en la red. Comprueba sus etiquetas y el escenario propietario; conserva recursos externos y reconcilia solo un endpoint Anvil huérfano del mismo escenario."),
     )
     for marker, message in guidance:
         if marker in lowered:
@@ -186,9 +294,18 @@ class DockerManager:
         except DockerException as error:
             raise DockerManagerError(f"Docker daemon is unavailable: {error}") from error
 
-    def pin_runtime_images(self, runtime_devices: list[dict[str, Any]]) -> None:
+    @staticmethod
+    def deployment_deadline() -> float:
+        """Start the configured wall-clock budget for Docker deployment work."""
+        return time.monotonic() + _DEPLOY_TIMEOUT_SECONDS
+
+    def pin_runtime_images(
+        self, runtime_devices: list[dict[str, Any]], *, deadline: float | None = None,
+    ) -> None:
         """Resolve configured tags once and persist an immutable local image pin."""
         for runtime_device in runtime_devices:
+            if deadline is not None:
+                self._ensure_deployment_time(deadline)
             adapter = DEVICE_REGISTRY.get(runtime_device.get("device_type"))
             if adapter is None or getattr(adapter, "network_resource", False):
                 continue
@@ -201,6 +318,8 @@ class DockerManager:
             try:
                 stored_image_id = image_id
                 image = self.client.images.get(image_pin or configured_ref)
+                if deadline is not None:
+                    self._ensure_deployment_time(deadline)
                 image_id = getattr(image, "id", None) or (image.attrs or {}).get("Id")
                 attrs = image.attrs if isinstance(image.attrs, dict) else {}
                 if image_pin and (image_pin not in (attrs.get("RepoTags") or [])
@@ -221,6 +340,8 @@ class DockerManager:
                         existing_pin = self.client.images.get(image_pin)
                     except ImageNotFound:
                         existing_pin = None
+                    if deadline is not None:
+                        self._ensure_deployment_time(deadline)
                     if existing_pin is not None:
                         existing_id = getattr(existing_pin, "id", None) or (existing_pin.attrs or {}).get("Id")
                         if existing_id != image_id:
@@ -228,7 +349,11 @@ class DockerManager:
                     elif not image.tag(f"anvil-pinned/{repo_key}", image_id.removeprefix("sha256:")):
                         raise DockerManagerError(f"Unable to create immutable local image pin for '{configured_ref}'")
                     else:
+                        if deadline is not None:
+                            self._ensure_deployment_time(deadline)
                         pinned_image = self.client.images.get(image_pin)
+                        if deadline is not None:
+                            self._ensure_deployment_time(deadline)
                         pinned_id = getattr(pinned_image, "id", None) or (pinned_image.attrs or {}).get("Id")
                         if pinned_id != image_id:
                             raise DockerManagerError(f"New image pin '{image_pin}' did not resolve to its source image")
@@ -248,6 +373,8 @@ class DockerManager:
             runtime_device["image_ref"] = configured_ref
             runtime_device["image_id"] = image_id
             runtime_device["image_pin"] = image_pin
+        if deadline is not None:
+            self._ensure_deployment_time(deadline)
 
     @staticmethod
     def _network_name(scenario_id: str, zone_id: str = "default", zoned: bool = False) -> str:
@@ -345,24 +472,40 @@ class DockerManager:
         normalized = re.sub(r"[^a-zA-Z0-9-]+", "-", value).strip("-").lower() or "node"
         return normalized[:63].rstrip("-") or "node"
 
+    @staticmethod
+    def _deployment_deadline_error() -> DockerManagerError:
+        return DockerManagerError(
+            f"El despliegue superó el límite de {_DEPLOY_TIMEOUT_SECONDS:g} segundos. "
+            "Anvil detuvo la fase en curso; revisa el estado del escenario "
+            "y el daemon Docker antes de reintentarlo. Si ya se habían creado recursos, "
+            "se intenta retirarlos. Puedes ajustar ANVIL_DEPLOY_TIMEOUT_SECONDS "
+            "tras revisar la capacidad del host."
+        )
+
+    @staticmethod
+    def _ensure_deployment_time(deadline: float) -> float:
+        """Return remaining deployment budget or raise before starting more work."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DockerManager._deployment_deadline_error()
+        return remaining
+
     def deploy(
         self,
         scenario_id: str,
         subnet: str,
         runtime_devices: list[dict[str, Any]],
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         deployment_started = time.monotonic()
+        deployment_deadline = deadline if deadline is not None else self.deployment_deadline()
+        if deadline is not None:
+            deployment_started = deadline - _DEPLOY_TIMEOUT_SECONDS
+        self._ensure_deployment_time(deployment_deadline)
         networks: dict[str, Any] = {}
         created_containers = []
-        published_ports: list[int] = []
-        for runtime_device in runtime_devices:
-            if runtime_device.get("external_access"):
-                port = runtime_device.get("external_port")
-                if port is None or port in published_ports:
-                    raise DockerManagerError(
-                        "External host ports must be present and unique within a scenario"
-                    )
-                published_ports.append(port)
+        self._validate_external_bindings(runtime_devices)
         self._validate_scenario_budget(runtime_devices)
         retention_requested = any(item.get("device_type") == "plc-s7"
                                   and item.get("config", {}).get("retain_logic_state") is True
@@ -374,19 +517,30 @@ class DockerManager:
                 and item.get("config", {}).get("inspect_protocol") == "modbus-tcp")
             for item in runtime_devices
         )
-        data_volume_requested = retention_requested or scada_history_requested or protocol_audit_requested
+        field_quality_requested = any(
+            item.get("device_type") in {"plc-s7", "modbus-tcp"}
+            and any(binding.get("direction") == "input" for binding in
+                    item.get("config", {}).get("field_bridge", {}).get("bindings", []))
+            for item in runtime_devices
+        )
+        data_volume_requested = (retention_requested or scada_history_requested
+                                 or protocol_audit_requested or field_quality_requested)
         existing_retention_volumes: set[str] = set()
         if data_volume_requested:
             try:
+                self._ensure_deployment_time(deployment_deadline)
                 existing_retention_volumes = {
                     volume.name for volume in self.client.volumes.list(
                         filters={"label": f"anvil.scenario_id={scenario_id}"})
                 }
+                self._ensure_deployment_time(deployment_deadline)
             except DockerException as error:
                 raise DockerManagerError(f"Unable to inspect PLC retention data: {_docker_error_message(error)}") from error
         try:
+            self._ensure_deployment_time(deployment_deadline)
             if self._scenario_containers(scenario_id):
                 raise DockerManagerError("Scenario already has managed containers")
+            self._ensure_deployment_time(deployment_deadline)
             zone_specs: dict[str, tuple[str, str, bool]] = {}
             switch_by_zone: dict[str, str] = {}
             for item in runtime_devices:
@@ -415,13 +569,16 @@ class DockerManager:
                 name = self._network_name(scenario_id)
                 zone_specs["default"] = (name, subnet, False)
             for zone_id, (network_name, zone_subnet, _zoned) in zone_specs.items():
+                self._ensure_deployment_time(deployment_deadline)
                 for stale_network in self.client.networks.list(names=[network_name]):
+                    self._ensure_deployment_time(deployment_deadline)
                     if stale_network.name != network_name:
                         continue
                     labels = stale_network.attrs.get("Labels") or {}
                     if labels.get("anvil.managed") != "true" or labels.get("anvil.scenario_id") != scenario_id:
                         raise DockerManagerError("A network with this name exists outside this scenario; it has been preserved")
                     stale_network.remove()
+                    self._ensure_deployment_time(deployment_deadline)
                 networks[zone_id] = self.client.networks.create(
                     network_name,
                     driver="bridge",
@@ -435,19 +592,38 @@ class DockerManager:
                             **({"anvil.switch_node_id": switch_by_zone[zone_id]} if zone_id in switch_by_zone else {})},
                             ipam=IPAMConfig(pool_configs=[IPAMPool(subnet=zone_subnet)]),
                 )
+                self._ensure_deployment_time(deployment_deadline)
             if any(item.get("device_type") == "protocol-ingress" for item in runtime_devices):
+                self._ensure_deployment_time(deployment_deadline)
                 networks["__ingress__"] = self._create_ingress_network(scenario_id)
+                self._ensure_deployment_time(deployment_deadline)
             for runtime_device in runtime_devices:
                 adapter = DEVICE_REGISTRY.get(runtime_device.get("device_type"))
                 if adapter and getattr(adapter, "network_resource", False):
                     continue
+                self._ensure_deployment_time(deployment_deadline)
                 container = self._create_runtime_container(scenario_id, runtime_device, networks)
                 created_containers.append(container)
+                self._ensure_deployment_time(deployment_deadline)
                 if runtime_device.get("device_type") == "egress-gateway":
                     self.client.networks.get("bridge").connect(container)
+                    self._ensure_deployment_time(deployment_deadline)
                 container.start()
+                self._ensure_deployment_time(deployment_deadline)
             for container in created_containers:
-                self._wait_until_healthy(container)
+                remaining = self._ensure_deployment_time(deployment_deadline)
+                try:
+                    self._wait_until_healthy(
+                        container, timeout_seconds=min(_HEALTHCHECK_TIMEOUT_SECONDS, remaining),
+                    )
+                except DockerManagerError as error:
+                    if time.monotonic() >= deployment_deadline:
+                        raise self._deployment_deadline_error() from error
+                    raise
+                self._ensure_deployment_time(deployment_deadline)
+            self._ensure_deployment_time(deployment_deadline)
+            result = self.status(scenario_id)
+            self._ensure_deployment_time(deployment_deadline)
         except DockerManagerError as error:
             cleanup_failures = self._cleanup_failed_deploy(
                 scenario_id, list(networks.values()), created_containers
@@ -474,9 +650,24 @@ class DockerManager:
             if cleanup_failures:
                 detail += f" Deployment rollback incomplete: {'; '.join(cleanup_failures)}"
             raise DockerManagerError(f"Unable to deploy scenario: {detail}") from error
-        result = self.status(scenario_id)
         result["deployment_duration_seconds"] = round(time.monotonic() - deployment_started, 3)
         return result
+
+    @staticmethod
+    def _validate_external_bindings(runtime_devices: list[dict[str, Any]]) -> None:
+        """Ensure host publications are unique by address and port."""
+        published: set[tuple[str, int]] = set()
+        for runtime_device in runtime_devices:
+            if not runtime_device.get("external_access"):
+                continue
+            host_ip = runtime_device.get("external_host_ip", "127.0.0.1")
+            port = runtime_device.get("external_port")
+            binding = (host_ip, port)
+            if port is None or binding in published:
+                raise DockerManagerError(
+                    "External host bindings must be present and unique by IP and port within a scenario"
+                )
+            published.add(binding)
 
     @classmethod
     def _apply_container_security(cls, config: dict[str, Any], runtime_device: dict[str, Any]) -> None:
@@ -512,18 +703,12 @@ class DockerManager:
             )
 
     @classmethod
-    def _validate_scenario_budget(cls, runtime_devices: list[dict[str, Any]]) -> None:
-        """Reject scenario plans whose bounded containers exceed configured budgets."""
-        if min(_SCENARIO_MAX_NODES, _SCENARIO_MAX_MEMORY_BYTES, _SCENARIO_MAX_NANO_CPUS) <= 0:
-            raise DockerManagerError("Scenario node, memory, and CPU budgets must be positive")
+    def scenario_resource_totals(cls, runtime_devices: list[dict[str, Any]]) -> tuple[int, int, int]:
+        """Return planned node count, memory bytes and nanocpus using enforced container limits."""
         container_devices = [device for device in runtime_devices
                              if not (DEVICE_REGISTRY.get(device.get("device_type"))
                                      and getattr(DEVICE_REGISTRY[device["device_type"]], "network_resource", False))]
         node_count = len(runtime_devices)
-        if node_count > _SCENARIO_MAX_NODES:
-            raise DockerManagerError(
-                f"Scenario contains {node_count} runtime nodes; configured maximum is {_SCENARIO_MAX_NODES}"
-            )
         memory_bytes = 0
         nano_cpus = 0
         for device in container_devices:
@@ -533,6 +718,18 @@ class DockerManager:
                 raise DockerManagerError(f"Invalid internal memory limit for '{device.get('device_type')}'")
             memory_bytes += int(match.group(1)) * cls._MEMORY_UNIT_BYTES[match.group(2)]
             nano_cpus += cpu
+        return node_count, memory_bytes, nano_cpus
+
+    @classmethod
+    def _validate_scenario_budget(cls, runtime_devices: list[dict[str, Any]]) -> None:
+        """Reject scenario plans whose bounded containers exceed configured budgets."""
+        if min(_SCENARIO_MAX_NODES, _SCENARIO_MAX_MEMORY_BYTES, _SCENARIO_MAX_NANO_CPUS) <= 0:
+            raise DockerManagerError("Scenario node, memory, and CPU budgets must be positive")
+        node_count, memory_bytes, nano_cpus = cls.scenario_resource_totals(runtime_devices)
+        if node_count > _SCENARIO_MAX_NODES:
+            raise DockerManagerError(
+                f"Scenario contains {node_count} runtime nodes; configured maximum is {_SCENARIO_MAX_NODES}"
+            )
         if memory_bytes > _SCENARIO_MAX_MEMORY_BYTES:
             raise DockerManagerError(
                 f"Scenario memory limit total {memory_bytes} bytes exceeds configured budget "
@@ -635,7 +832,9 @@ class DockerManager:
                             _scada_history_volume_name(scenario_id, node_id)
                             if labels.get("anvil.purpose") == "scada-history" else
                             _protocol_audit_volume_name(scenario_id, node_id)
-                            if labels.get("anvil.purpose") == "protocol-audit" else None)
+                            if labels.get("anvil.purpose") == "protocol-audit" else
+                            _field_quality_volume_name(scenario_id, node_id)
+                            if labels.get("anvil.purpose") == "field-quality" else None)
                 if (labels.get("anvil.managed") != "true" or labels.get("anvil.scenario_id") != scenario_id
                         or expected is None or labels.get("anvil.volume_name") != expected
                         or getattr(volume, "name", None) != expected):
@@ -659,7 +858,9 @@ class DockerManager:
                         _scada_history_volume_name(scenario_id, node_id)
                         if labels.get("anvil.purpose") == "scada-history" else
                         _protocol_audit_volume_name(scenario_id, node_id)
-                        if labels.get("anvil.purpose") == "protocol-audit" else None)
+                        if labels.get("anvil.purpose") == "protocol-audit" else
+                        _field_quality_volume_name(scenario_id, node_id)
+                        if labels.get("anvil.purpose") == "field-quality" else None)
             if (name in previous_names or labels.get("anvil.managed") != "true"
                     or labels.get("anvil.scenario_id") != scenario_id or expected is None
                     or labels.get("anvil.volume_name") != expected or name != expected):
@@ -769,6 +970,35 @@ class DockerManager:
             ) from error
         return self.status(scenario_id)
 
+    def destroy_node(self, scenario_id: str, runtime_device: dict[str, Any]) -> dict[str, Any]:
+        """Remove one managed runtime container while keeping its scenario plan."""
+        node_id = runtime_device.get("node_id")
+        adapter = DEVICE_REGISTRY.get(runtime_device.get("device_type"))
+        if not node_id or adapter is None:
+            raise DockerManagerError("Cannot destroy a node without a registered runtime adapter")
+        if getattr(adapter, "network_resource", False):
+            raise DockerManagerError("Network resource nodes cannot be destroyed independently")
+        try:
+            matches = [container for container in self._scenario_containers(scenario_id)
+                       if (getattr(container, "labels", {}) or {}).get("anvil.managed") == "true"
+                       and (getattr(container, "labels", {}) or {}).get("anvil.scenario_id") == scenario_id
+                       and (getattr(container, "labels", {}) or {}).get("anvil.node_id") == node_id]
+            if len(matches) > 1:
+                raise DockerManagerError(f"Found multiple managed containers for node '{node_id}'; preserving them")
+            if not matches:
+                return self.status(scenario_id)
+            container = matches[0]
+            if container.status in {"running", "paused", "restarting"}:
+                container.stop(timeout=5)
+            container.remove(force=False)
+        except DockerManagerError:
+            raise
+        except DockerException as error:
+            raise DockerManagerError(
+                f"Unable to destroy node '{node_id}': {_docker_error_message(error)}"
+            ) from error
+        return self.status(scenario_id)
+
     def recreate_node(self, scenario_id: str, runtime_device: dict[str, Any]) -> dict[str, Any]:
         """Recreate one missing scenario container from its persisted runtime plan."""
         node_id = runtime_device.get("node_id")
@@ -849,8 +1079,10 @@ class DockerManager:
                                precondition: dict[str, Any] | None = None) -> dict[str, Any]:
         """Converge a journaled node operation after an interrupted request."""
         node_id = runtime_device.get("node_id")
-        if not node_id or action not in {"start", "stop", "restart", "pause", "resume", "recreate"}:
+        if not node_id or action not in {"start", "stop", "restart", "pause", "resume", "recreate", "destroy"}:
             raise DockerManagerError("Stored node operation is invalid")
+        if action == "destroy":
+            return self.destroy_node(scenario_id, runtime_device)
         observed = self.status(scenario_id)
         state = next((item for item in observed.get("containers", []) if item.get("node_id") == node_id), None)
 
@@ -960,6 +1192,18 @@ class DockerManager:
             config["labels"]["anvil.retain_logic_state"] = "true"
             data_mounts.append(Mount(target="/var/lib/anvil/retention", source=volume_name,
                                      type="volume", read_only=False))
+        if (device_type in {"plc-s7", "modbus-tcp"}
+                and any(binding.get("direction") == "input" for binding in
+                        runtime_device.get("config", {}).get("field_bridge", {}).get("bindings", []))):
+            node_id = str(runtime_device.get("node_id", ""))
+            if not node_id:
+                raise DockerManagerError("Field quality volume requires a stable node_id")
+            volume_name = _field_quality_volume_name(scenario_id, node_id)
+            labels = _scenario_data_volume_labels(scenario_id, node_id, "field-quality", volume_name)
+            self._ensure_scenario_data_volume(volume_name, labels, "Field quality")
+            config["labels"]["anvil.field_quality_buffer"] = "true"
+            data_mounts.append(Mount(target="/var/lib/anvil/field-quality", source=volume_name,
+                                     type="volume", read_only=False))
         elif device_type == "scada":
             node_id = str(runtime_device.get("node_id", ""))
             if not node_id:
@@ -974,6 +1218,20 @@ class DockerManager:
             config["labels"]["anvil.scada_history_buffer"] = "true"
             data_mounts.append(Mount(target="/var/lib/anvil/scada-history", source=volume_name,
                                      type="volume", read_only=False))
+            for target in scada_config.get("targets", []):
+                quality_path = target.get("field_quality_path")
+                if not isinstance(quality_path, str) or not quality_path.startswith("/var/lib/anvil/field-quality/"):
+                    continue
+                source_node_id = str(target.get("node_id", ""))
+                if not source_node_id:
+                    raise DockerManagerError("SCADA field quality mount requires a target node_id")
+                quality_volume = _field_quality_volume_name(scenario_id, source_node_id)
+                quality_labels = _scenario_data_volume_labels(
+                    scenario_id, source_node_id, "field-quality", quality_volume,
+                )
+                self._ensure_scenario_data_volume(quality_volume, quality_labels, "Field quality")
+                data_mounts.append(Mount(target=os.path.dirname(quality_path), source=quality_volume,
+                                         type="volume", read_only=True))
         if (device_type in {"plc-s7", "modbus-tcp"}
                 or (device_type == "tcp-gateway"
                     and runtime_device.get("config", {}).get("inspect_protocol") == "modbus-tcp")):
@@ -1150,73 +1408,23 @@ class DockerManager:
 
             import ipaddress
             address = str(ipaddress.ip_address(host))
-            if protocol == "s7":
-                rack = int(target_config.get("rack", 0))
-                slot = int(target_config.get("slot", 1))
-                script = (
-                    "import socket,struct\n"
-                    f"h={address!r};p={int(port)};rack={rack};slot={slot}\n"
-                    "def exact(s,n):\n"
-                    " b=b''\n"
-                    " while len(b)<n:\n"
-                    "  x=s.recv(n-len(b))\n"
-                    "  if not x: raise RuntimeError('peer closed during S7 handshake')\n"
-                    "  b+=x\n"
-                    " return b\n"
-                    "def tpkt(s):\n"
-                    " h=exact(s,4);n=struct.unpack('>H',h[2:4])[0]\n"
-                    " if n<7 or n>4096: raise RuntimeError('invalid TPKT length')\n"
-                    " return h+exact(s,n-4)\n"
-                    "s=socket.create_connection((h,p),timeout=1.5);s.settimeout(1.5)\n"
-                    "dst=(0x100|(rack<<5)|slot)&0xffff\n"
-                    "s.sendall(b'\\x03\\x00\\x00\\x16\\x11\\xe0\\x00\\x00\\x00\\x01\\x00\\xc1\\x02'+struct.pack('>H',0x100)+b'\\xc2\\x02'+struct.pack('>H',dst)+b'\\xc0\\x01\\x0a')\n"
-                    "cc=tpkt(s)\n"
-                    "if len(cc)<7 or cc[5]!=0xd0: raise RuntimeError('S7 COTP connection confirm was not received')\n"
-                    "s.sendall(bytes.fromhex('0300001902f08032010000000100080000f0000001000101e0'))\n"
-                    "ack=tpkt(s)\n"
-                    "if len(ack)<9 or ack[7]!=0x32 or ack[8]!=0x03 or b'\\xf0' not in ack: raise RuntimeError('S7 setup communication was not acknowledged')\n"
-                    "s.close();print('S7 setup acknowledged')\n"
-                )
-            elif protocol == "modbus-tcp":
+            config = dict(target_config)
+            if protocol == "modbus-tcp":
                 unit_id = int(target_config.get("unit_id", 1))
                 if not 0 <= unit_id <= 255:
                     raise DockerManagerError("Invalid Modbus unit ID in route target")
-                script = (
-                    "import socket,struct\n"
-                    f"h={address!r};p={int(port)};unit={unit_id}\n"
-                    "def exact(s,n):\n"
-                    " b=b''\n"
-                    " while len(b)<n:\n"
-                    "  x=s.recv(n-len(b))\n"
-                    "  if not x: raise RuntimeError('peer closed during Modbus response')\n"
-                    "  b+=x\n"
-                    " return b\n"
-                    "s=socket.create_connection((h,p),timeout=1.5);s.settimeout(1.5)\n"
-                    "tid=0xa71;request=struct.pack('>HHHBBHH',tid,0,6,unit,3,0,1);s.sendall(request)\n"
-                    "head=exact(s,7);length=struct.unpack('>H',head[4:6])[0];tail=exact(s,length-1)\n"
-                    "if struct.unpack('>H',head[:2])[0]!=tid or head[2:4]!=b'\\x00\\x00' or head[6]!=unit: raise RuntimeError('invalid Modbus TCP response header')\n"
-                    "if not tail or tail[0] not in (3,0x83): raise RuntimeError('Modbus holding-register request was not acknowledged')\n"
-                    "s.close();print('Modbus TCP request acknowledged')\n"
-                )
-            elif protocol == "field-http":
-                script = (
-                    "import urllib.error,urllib.request\n"
-                    f"url='http://{address}:{int(port)}/__anvil_diagnostic_probe__'\n"
-                    "try:\n"
-                    " r=urllib.request.urlopen(url,timeout=1.5);code=r.status;r.close()\n"
-                    "except urllib.error.HTTPError as e: code=e.code\n"
-                    "if code!=404: raise RuntimeError('field HTTP probe expected 404, received %s'%code)\n"
-                    "print('field HTTP listener acknowledged read-only probe')\n"
-                )
-            else:
-                script = (
-                    "import socket\n"
-                    f"s=socket.create_connection(({address!r},{int(port)}),timeout=1.5);s.close();print('TCP connection established')\n"
-                )
+                config["unit_id"] = unit_id
+            if protocol == "s7":
+                config["rack"] = int(config.get("rack", 0))
+                config["slot"] = int(config.get("slot", 1))
+                if not 0 <= config["rack"] <= 7 or not 0 <= config["slot"] <= 31:
+                    raise DockerManagerError("Invalid S7 rack or slot in route target")
+            script = _NETWORK_ROUTE_PROBE_SCRIPT
 
             created = self.client.api.exec_create(
                 container.id,
-                cmd=["python", "-c", script],
+                cmd=["python", "-c", script, protocol, address, str(int(port)),
+                     json.dumps(config, separators=(",", ":"))],
                 stdout=True,
                 stderr=True,
                 stdin=False,
@@ -1256,6 +1464,11 @@ class DockerManager:
                 raise DockerManagerError("The selected Modbus route gateway is missing or ambiguous")
             container = matches[0]
             container.reload()
+            state = (container.attrs.get("State") if isinstance(container.attrs, dict) else {}) or {}
+            runtime_identity = {
+                "container_id": str(getattr(container, "id", "")),
+                "started_at": state.get("StartedAt"),
+            }
             labels = container.labels or {}
             if (container.status != "running" or labels.get("anvil.route_inspect_protocol") != "modbus-tcp"):
                 raise DockerManagerError("The selected route is not an active Modbus TCP inspection gateway")
@@ -1288,12 +1501,40 @@ class DockerManager:
                 raise DockerManagerError("Route interception gateway returned an invalid control response") from error
             if not isinstance(result, dict) or result.get("ok") is not True:
                 raise DockerManagerError("Route interception gateway rejected the control request")
+            if rules is not None:
+                result["runtime_identity"] = runtime_identity
             return result
         except DockerManagerError:
             raise
         except (DockerException, OSError, KeyError, TypeError, ValueError) as error:
             raise DockerManagerError(
                 f"Unable to update Modbus route interception: {_docker_error_message(error)}"
+            ) from error
+
+    def modbus_route_runtime_identity(self, scenario_id: str, route_node_id: str) -> dict[str, str | None]:
+        """Return identity for the exact running Modbus inspection gateway."""
+        try:
+            matches = [container for container in self._scenario_containers(scenario_id)
+                       if container.labels.get("anvil.node_id") == route_node_id
+                       and container.labels.get("anvil.role") == "tcp-gateway"]
+            if len(matches) != 1:
+                raise DockerManagerError("The selected Modbus route gateway is missing or ambiguous")
+            container = matches[0]
+            container.reload()
+            labels = container.labels or {}
+            if (container.status != "running"
+                    or labels.get("anvil.route_inspect_protocol") != "modbus-tcp"):
+                raise DockerManagerError("The selected route is not an active Modbus TCP inspection gateway")
+            state = (container.attrs.get("State") if isinstance(container.attrs, dict) else {}) or {}
+            return {
+                "container_id": str(getattr(container, "id", "")),
+                "started_at": state.get("StartedAt"),
+            }
+        except DockerManagerError:
+            raise
+        except (DockerException, OSError, KeyError, TypeError, ValueError) as error:
+            raise DockerManagerError(
+                f"Unable to inspect Modbus route gateway: {_docker_error_message(error)}"
             ) from error
 
     def probe_field_bindings(
@@ -1321,25 +1562,7 @@ class DockerManager:
             container.reload()
             if container.status != "running":
                 return {"status": "unreachable", "detail": f"Source container is {container.status}", "bindings": []}
-            script = (
-                "import json,sys,time\n"
-                "expected=json.loads(sys.argv[1]);deadline=time.monotonic()+3.0;results=[]\n"
-                "while True:\n"
-                " try:\n"
-                "  with open('/tmp/anvil-field-links.json') as f:data=json.load(f)\n"
-                " except (OSError,ValueError):data={}\n"
-                " now=time.time();results=[]\n"
-                " for binding in expected:\n"
-                "  item=data.get(binding['address'])\n"
-                "  if item is None or item.get('source_node_id')!=binding['field_id'] or item.get('source_address')!=binding['field_port']:\n"
-                "   results.append({'address':binding['address'],'field_id':binding['field_id'],'field_port':binding['field_port'],'status':'missing'})\n"
-                "   continue\n"
-                "  last=item.get('last_success');age=round((now-last)*1000) if isinstance(last,(int,float)) else None\n"
-                "  results.append({'address':binding['address'],'field_id':binding['field_id'],'field_port':binding['field_port'],'status':'good' if age is not None and age<=2000 else 'stale','age_ms':age})\n"
-                " if all(item['status']=='good' for item in results) or time.monotonic()>=deadline:break\n"
-                " time.sleep(.1)\n"
-                "print(json.dumps({'bindings':results},separators=(',',':')))\n"
-            )
+            script = _FIELD_BINDING_PROBE_SCRIPT
             created = self.client.api.exec_create(
                 container.id,
                 cmd=["python", "-c", script, json.dumps(expected, separators=(",", ":"))],
@@ -1533,8 +1756,8 @@ class DockerManager:
         except DockerException as error:
             raise DockerManagerError(f"Unable to start packet capture: {_docker_error_message(error)}") from error
 
-    def export_packet_capture(self, scenario_id: str, capture_id: str) -> bytes:
-        """Stop all capture sidecars, merge their bounded PCAPs and remove them."""
+    def export_packet_capture(self, scenario_id: str, capture_id: str, *, consume: bool = True) -> bytes:
+        """Stop capture sidecars, merge their PCAPs and optionally consume them."""
         matches = [container for container in self._scenario_containers(scenario_id)
                    if container.labels.get("anvil.role") == "packet-capture"
                    and container.labels.get("anvil.capture_id") == capture_id]
@@ -1542,6 +1765,7 @@ class DockerManager:
             raise DockerManagerError("Packet capture is missing or ambiguous")
         pcaps = []
         export_error: Exception | None = None
+        export_ready = False
         try:
             for capture in matches:
                 try:
@@ -1557,7 +1781,9 @@ class DockerManager:
             if export_error:
                 raise DockerManagerError(f"Unable to export packet capture: {_docker_error_message(export_error)}") from export_error
             try:
-                return merge_pcaps(pcaps)
+                merged = merge_pcaps(pcaps)
+                export_ready = True
+                return merged
             except ValueError as error:
                 raise DockerManagerError(str(error)) from error
         except DockerManagerError:
@@ -1565,11 +1791,27 @@ class DockerManager:
         except (DockerException, OSError, ValueError, UnicodeDecodeError) as error:
             raise DockerManagerError(f"Unable to export packet capture: {_docker_error_message(error)}") from error
         finally:
-            for capture in matches:
+            if consume and export_ready:
                 try:
-                    capture.remove(force=True)
-                except DockerException:
+                    self.consume_packet_capture(scenario_id, capture_id)
+                except DockerManagerError:
                     pass
+
+    def consume_packet_capture(self, scenario_id: str, capture_id: str) -> None:
+        """Remove stopped capture sidecars after a durable export succeeds."""
+        matches = [container for container in self._scenario_containers(scenario_id)
+                   if container.labels.get("anvil.role") == "packet-capture"
+                   and container.labels.get("anvil.capture_id") == capture_id]
+        if not matches or len(matches) > 16:
+            raise DockerManagerError("Packet capture is missing or ambiguous")
+        failures = []
+        for capture in matches:
+            try:
+                capture.remove(force=True)
+            except DockerException as error:
+                failures.append(f"{capture.name}: {_docker_error_message(error)}")
+        if failures:
+            raise DockerManagerError("Unable to consume packet capture sidecars: " + "; ".join(failures))
 
     def open_participant_terminal(self, scenario_id: str, node_id: str) -> tuple[str, Any]:
         """Attach a non-root interactive shell to one opted-in participant station."""
@@ -1821,7 +2063,10 @@ class DockerManager:
                 or len(payload["events"]) > 10_000 or type(payload.get("cursor")) is not int
                 or payload["cursor"] < 0 or type(payload.get("dropped_events")) is not int
                 or payload["dropped_events"] < 0 or type(payload.get("pending_count")) is not int
-                or payload["pending_count"] < len(payload["events"])):
+                or payload["pending_count"] < len(payload["events"])
+                or ("queue_generation" in payload and
+                    (not isinstance(payload["queue_generation"], str)
+                     or not re.fullmatch(r"[0-9a-f]{32}", payload["queue_generation"])) )):
             raise DockerManagerError(f"Protocol audit queue returned an invalid batch for '{node_id}'")
         event_ids = []
         for event in payload["events"]:
@@ -1929,7 +2174,8 @@ class DockerManager:
             purpose = labels.get("anvil.purpose")
             expected = (_retention_volume_name(scenario_id, node_id or "") if purpose == "plc-retention" else
                         _scada_history_volume_name(scenario_id, node_id or "") if purpose == "scada-history" else
-                        _protocol_audit_volume_name(scenario_id, node_id or "") if purpose == "protocol-audit" else None)
+                        _protocol_audit_volume_name(scenario_id, node_id or "") if purpose == "protocol-audit" else
+                        _field_quality_volume_name(scenario_id, node_id or "") if purpose == "field-quality" else None)
             if (expected and scenario_id and scenario_id not in known_scenario_ids
                     and labels.get("anvil.volume_name") == expected
                     and getattr(volume, "name", None) == expected):

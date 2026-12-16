@@ -56,6 +56,14 @@ permitida. El runtime conserva muestras recientes y el backend las incorpora a
 SQLite. Si el escenario o el runtime SCADA se detienen, no hay adquisición
 nueva, aunque el histórico ya persistido siga disponible.
 
+La ficha del SCADA permite configurar `history_retention_days`: `0` conserva
+el histórico sin caducidad automática y `1`–`3650` elimina muestras anteriores
+a ese número de días. El recolector aplica esta limpieza en cada ciclo también
+si el escenario está detenido; en ese caso solo modifica las muestras
+expiradas de ese SCADA y no abre conexiones a Docker ni cambia el estado de
+alarmas. Un escenario detenido conserva así las muestras todavía dentro del
+plazo, pero no genera nuevas lecturas.
+
 #### Buffer durable y recuperación tras una interrupción
 
 El runtime mantiene dos buffers distintos. `history_capacity` conserva una
@@ -89,7 +97,7 @@ dispositivo fuente.
 
 La cola está acotada por número de muestras y tamaño serializado. Si se llena,
 elimina las muestras pendientes más antiguas para admitir las nuevas e incrementa
-`dropped_samples`; el snapshot vivo lo expone y el inspector muestra un aviso.
+`dropped_samples`; el backend conserva el total acumulado por SCADA en su SQLite, registra incrementos y reinicios del contador (`scada.history_samples_dropped` / `scada.history_drop_counter_reset`) y devuelve el estado junto al histórico. El aviso del inspector también aparece cuando el SCADA está detenido, aunque ya no haya una lectura en vivo.
 Una cola llena sigue implicando una brecha histórica, y debe dimensionarse según
 el número de tags, intervalo de sondeo y duración de interrupción que se quiera
 tolerar. Borrar el escenario elimina también las muestras que aún no se hayan
@@ -100,10 +108,28 @@ confirmado en el SQLite del backend.
 | Fuente | PLC/servidor que publica los datos | Nodo S7 o Modbus seleccionado |
 | Tag | Medida, estado o consigna que se consulta | Protocolo, dirección y tipo del punto |
 | Sondeo | Solicitud periódica del cliente | Periodo de adquisición configurado |
-| Calidad | Validez/vigencia de la lectura | `good`, `waiting`, obsoleta o error según la operación |
+| Calidad | Validez/vigencia de la lectura | `good`, `fault`, `waiting`, `stale`, `unknown` o `bad` según la capa de adquisición |
 | Buffer | Memoria temporal reciente | Buffer acotado en el runtime SCADA |
 | Histórico | Observaciones consultables en el tiempo | Persistencia SQLite del backend y exportación CSV |
 | Alarma | Condición que requiere atención | Reglas compatibles por umbral o estado, con reconocimiento |
+
+Cuando una señal S7/Modbus está enlazada a un sensor de campo, los endpoints de
+snapshot y alarmas del backend consultan también el estado `process_quality`
+del puente del PLC. La vista en vivo marca `fault`, `waiting` o `stale` por
+separado de la respuesta protocolaria y conserva las alarmas afectadas como
+obsoletas. El dato recibido del PLC no se sustituye: con un fallo inyectado
+puede ser la última muestra congelada. Esta información no viaja por S7/Modbus
+y no la ven clientes externos.
+
+El PLC enlazado publica la calidad en un volumen Docker privado del escenario;
+solo el PLC escribe y el contenedor SCADA lo monta en modo solo lectura. SCADA
+consulta ese archivo junto a cada lectura protocolaria y añade `quality`,
+`communication_quality` y `process_quality` antes de guardar la muestra en su
+cola durable. Si aún no existe una lectura de campo válida, registra `waiting`;
+si se supera el timeout del puente, registra `stale`. El valor del protocolo
+se conserva sin alteración. En el export Compose se genera el mismo montaje
+compartido de solo lectura. El diagnóstico es interno de Anvil; no se expone en
+puertos ni se transmite a clientes S7/Modbus externos.
 
 La HMI y SCADA pueden compartir datos, pero tienen papeles diferentes en el
 modelo Anvil: la HMI presenta operación y sinóptico; SCADA adquiere varios
@@ -128,9 +154,12 @@ histórico. En productos reales ambas funciones pueden convivir.
 
 Para cada origen se seleccionan dispositivo, protocolo y dirección del punto;
 además se configuran el intervalo de sondeo, buffer y reglas compatibles. El
-SCADA inicia solicitudes como cliente hacia los servidores S7/Modbus. La red o
-ruta debe permitir llegar al servicio, y seleccionar una zona o dibujar
-Ethernet no basta para incluir un punto en la adquisición. El flujo es
+SCADA inicia solicitudes como cliente hacia los servidores S7/Modbus TCP o
+RTU virtual. Para RTU, usa PyModbus SerialClient 8N1 conectado al túnel TCP raw
+privado del pseudo-terminal del dispositivo; ese túnel transporta bytes serie
+y no añade la cabecera MBAP. No reproduce un bus RS-485 ni permite multi-drop
+eléctrico. La red o ruta debe permitir llegar al servicio, y seleccionar una
+zona o dibujar Ethernet no basta para incluir un punto en la adquisición. El flujo es
 servidor de protocolo → cliente SCADA → buffer/runtime → persistencia backend →
 vista de histórico. Cada etapa tiene estado y límites propios documentados
 abajo; no equivale a un historiador industrial de alta disponibilidad.
@@ -173,6 +202,16 @@ más tiempo del que cubre el buffer SCADA, las muestras que roten fuera de él n
 pueden recuperar. La retención se limita a 1.000.000 de observaciones por escenario y se
 eliminan primero las más antiguas. La ruta de historial puede devolver datos durables
 aunque Docker no esté disponible; `live` indica si se obtuvo además el buffer actual.
+
+### Retención configurable por SCADA
+
+En el inspector del SCADA, **Retención del histórico (días)** permite podar
+muestras antiguas de ese colector: `0` la desactiva (valor predeterminado), y
+`1–3650` elimina las muestras con más antigüedad en cada ciclo de adquisición.
+La poda solo afecta a las filas del escenario y SCADA seleccionados; no borra
+alarmas activas, reconocimientos ni datos de otros colectores. El límite fijo de
+1.000.000 de observaciones por escenario sigue aplicándose como tope adicional.
+La configuración también se aplica mientras el runtime no aporte muestras nuevas.
 
 ## Configuración
 

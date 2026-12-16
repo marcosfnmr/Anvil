@@ -15,6 +15,19 @@ MAX_EVIDENCE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
+class _DuplicateJsonKey(ValueError):
+    pass
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJsonKey(key)
+        result[key] = value
+    return result
+
+
 def _safe_archive_path(path: str) -> bool:
     if not path or "\\" in path or "\x00" in path or path.startswith("/") or ":" in path:
         return False
@@ -42,9 +55,14 @@ def verify_evidence_bundle(bundle: BinaryIO | bytes) -> dict[str, Any]:
             if sum(info.file_size for info in infos) > MAX_EVIDENCE_UNCOMPRESSED_BYTES:
                 return {"valid": False, "checked_files": 0, "error": "bundle_resource_limit"}
             try:
-                manifest = json.loads(archive.read("manifest.json"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
+                manifest = json.loads(archive.read("manifest.json"), object_pairs_hook=_unique_json_object)
+            except (json.JSONDecodeError, UnicodeDecodeError, _DuplicateJsonKey):
                 return {"valid": False, "checked_files": 0, "error": "invalid_manifest"}
+            if (not isinstance(manifest, dict)
+                    or manifest.get("format") != "anvil-scenario-evidence"
+                    or type(manifest.get("schema_version")) is not int
+                    or manifest.get("schema_version") != 1):
+                return {"valid": False, "checked_files": 0, "error": "unsupported_manifest"}
             inventory = manifest.get("integrity") if isinstance(manifest, dict) else None
             if not isinstance(inventory, dict) or inventory.get("algorithm") != "sha256":
                 return {"valid": False, "checked_files": 0, "error": "unsupported_integrity_manifest"}

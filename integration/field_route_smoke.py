@@ -4,22 +4,53 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
+from http.cookiejar import CookieJar
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import docker
+
+COOKIE_JAR = CookieJar()
+HTTP = build_opener(HTTPCookieProcessor(COOKIE_JAR))
+SESSION_TOKEN: str | None = None
 
 
 def request(base_url: str, path: str, method: str = "GET", payload: dict | None = None):
     body = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if body else {}
+    if SESSION_TOKEN:
+        headers["Authorization"] = f"Bearer {SESSION_TOKEN}"
+        if method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            headers["Origin"] = base_url.rstrip("/")
     try:
-        with urlopen(Request(f"{base_url}{path}", data=body, headers=headers, method=method), timeout=60) as response:
+        with HTTP.open(Request(f"{base_url}{path}", data=body, headers=headers, method=method), timeout=60) as response:
             raw = response.read()
             return json.loads(raw) if raw else None
     except HTTPError as error:
         raise RuntimeError(f"{method} {path} failed ({error.code}): {error.read().decode(errors='replace')}") from error
+
+
+def authenticate(base_url: str) -> None:
+    global SESSION_TOKEN
+    status = request(base_url, "/api/auth/status")
+    if not status.get("auth_required"):
+        return
+    email = os.environ.get("ANVIL_SMOKE_EMAIL", "")
+    password = os.environ.get("ANVIL_SMOKE_PASSWORD", "")
+    if not email or not password:
+        raise RuntimeError("Authentication is enabled; set ANVIL_SMOKE_EMAIL and ANVIL_SMOKE_PASSWORD for this temporary test API")
+    if status.get("setup_required"):
+        token = os.environ.get("ANVIL_BOOTSTRAP_TOKEN", "")
+        if not token:
+            raise RuntimeError("The temporary API needs ANVIL_BOOTSTRAP_TOKEN for its first test account")
+        request(base_url, "/api/auth/bootstrap", "POST", {"email": email, "password": password, "token": token})
+    else:
+        request(base_url, "/api/auth/login", "POST", {"email": email, "password": password})
+    SESSION_TOKEN = next((cookie.value for cookie in COOKIE_JAR if cookie.name == "anvil_session"), None)
+    if SESSION_TOKEN is None:
+        raise RuntimeError("The test API authenticated but did not issue an Anvil session cookie")
 
 
 def main() -> int:
@@ -44,13 +75,15 @@ def main() -> int:
                      ]}}],
         "field_objects": [
             {"object_id": "valve", "type": "valve", "name": "Field valve", "zone_id": "field", "response_seconds": 0.1},
-            {"object_id": "sensor", "type": "analog_sensor", "name": "Field sensor", "zone_id": "field", "min_value": 0, "max_value": 100, "unit": "%"},
+            {"object_id": "sensor", "type": "analog_sensor", "name": "Field sensor", "zone_id": "control", "min_value": 0, "max_value": 100, "unit": "%"},
         ],
         "signal_connections": [],
+        "field_runtime": {"zone_id": "field"},
     }
     scenario_id = None
     try:
         request(args.base_url, "/api/ready")
+        authenticate(args.base_url)
         created = request(args.base_url, "/api/scenarios", "POST", payload)
         scenario_id = created["id"]
         root = f"/api/scenarios/{scenario_id}"
@@ -101,6 +134,12 @@ def main() -> int:
         gateways = [item for node, item in by_node.items() if node.startswith("__anvil_field_route_")]
         if plc_zones != {"control"} or field_zones != {"field"} or any(item.attrs["HostConfig"]["PortBindings"] for item in containers):
             raise AssertionError("PLC and field runtime must remain in separate zones without host ports")
+        runtime_environment = field_runtime.attrs["Config"]["Env"]
+        field_config = json.loads(next(value.removeprefix("FIELD_CONFIG=") for value in runtime_environment
+                                       if value.startswith("FIELD_CONFIG=")))
+        object_zones = {item["object_id"]: item["zone_id"] for item in field_config["objects"]}
+        if field_config.get("runtime_zone_id") != "field" or object_zones != {"valve": "field", "sensor": "control"}:
+            raise AssertionError(f"runtime zone and independent object locations were not preserved: {field_config}")
         if route_enabled:
             if len(gateways) != 1:
                 raise AssertionError("an enabled field route must materialize one gateway")

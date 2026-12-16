@@ -125,13 +125,19 @@ class ModbusSchemaTests(unittest.TestCase):
         runtime = ModbusTcpDevice().build_runtime_device(device)["config"]
         self.assertEqual((runtime["fault_probability"], runtime["fault_seed"]), (0.35, 17))
 
-    def test_rtu_rejects_tcp_fault_probability_settings(self) -> None:
-        with self.assertRaises(ValueError):
-            DeviceInput.model_validate({
-                "node_id": "mb-rtu-fault", "device_type": "modbus-tcp", "name": "meter",
-                "ip": "172.30.10.13", "config": {"transport": "rtu", "fault_probability": 0.5,
-                    "points": [{"type": "coil", "name": "pump"}]},
-            })
+    def test_rtu_behavior_profiles_are_passed_to_runtime(self) -> None:
+        device = DeviceInput.model_validate({
+            "node_id": "mb-rtu-fault", "device_type": "modbus-tcp", "name": "meter",
+            "ip": "172.30.10.13", "config": {"transport": "rtu", "response_delay_ms": 25,
+                "response_jitter_ms": 15, "response_jitter_distribution": "uniform",
+                "response_jitter_seed": 9, "fault_mode": "device_failure",
+                "fault_probability": 0.5, "fault_seed": 17,
+                "points": [{"type": "coil", "name": "pump"}]},
+        })
+        runtime = ModbusTcpDevice().build_runtime_device(device)["config"]
+        self.assertEqual((runtime["response_delay_ms"], runtime["response_jitter_ms"]), (25, 15))
+        self.assertEqual((runtime["fault_mode"], runtime["fault_probability"], runtime["fault_seed"]),
+                         ("device_failure", 0.5, 17))
 
     def test_modbus_jitter_distribution_and_seed_reach_runtime(self):
         for distribution in ("deterministic", "uniform", "normal"):
@@ -162,8 +168,6 @@ class ModbusSchemaTests(unittest.TestCase):
             {"transport": "rtu", "unit_id": 248, "points": [{"type": "coil", "name": "c"}]},
             {"transport": "rtu", "baudrate": 14400, "points": [{"type": "coil", "name": "c"}]},
             {"transport": "rtu", "parity": "E", "points": [{"type": "coil", "name": "c"}]},
-            {"transport": "rtu", "response_delay_ms": 1, "points": [{"type": "coil", "name": "c"}]},
-            {"transport": "rtu", "response_jitter_ms": 1, "points": [{"type": "coil", "name": "c"}]},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 ModbusTcpConfigInput.model_validate(payload)

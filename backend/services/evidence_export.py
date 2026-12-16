@@ -58,6 +58,7 @@ def build_evidence_bundle(
     scenario: Any,
     *,
     logs: dict[str, Any] | None = None,
+    deployment_bundle: bytes | None = None,
     capture_id: str | None = None,
     pcap: bytes | None = None,
 ) -> BinaryIO:
@@ -86,6 +87,12 @@ def build_evidence_bundle(
                 budget.consume(len(log_payload))
                 archive.writestr(filename, log_payload)
                 entries.append({"path": filename, "kind": "container_logs", "containers": len(logs.get("containers", []))})
+
+            if deployment_bundle is not None:
+                filename = "deployment/anvil-deployment.zip"
+                budget.consume(len(deployment_bundle))
+                archive.writestr(filename, deployment_bundle)
+                entries.append({"path": filename, "kind": "deployment_bundle", "bytes": len(deployment_bundle)})
 
             for device in scenario.runtime_devices():
                 if device["device_type"] != "scada":

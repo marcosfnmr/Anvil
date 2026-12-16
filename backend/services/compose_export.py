@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import hashlib
 import json
+import os
 import re
 import zipfile
 from pathlib import Path
@@ -96,7 +97,23 @@ def build_compose_bundle(scenario_id: str, scenario: Any, runtime_devices: list[
         # by `docker compose down` and gets a gateway selected by gw_priority.
         networks["host_bridge"] = {"driver": "bridge"}
     services: dict[str, Any] = {}
+    volumes: dict[str, Any] = {}
+    service_name_by_node: dict[str, str] = {}
     used_service_names: set[str] = set()
+    for device in runtime_devices:
+        adapter = DEVICE_REGISTRY.get(device["device_type"])
+        if adapter is None:
+            raise ValueError(f"Unsupported device type '{device['device_type']}'")
+        if getattr(adapter, "network_resource", False):
+            continue
+        base = re.sub(r"[^a-zA-Z0-9_-]+", "_", device["node_id"]).strip("_").lower() or "node"
+        service_name = base
+        suffix = 2
+        while service_name in used_service_names:
+            service_name = f"{base}_{suffix}"
+            suffix += 1
+        used_service_names.add(service_name)
+        service_name_by_node[device["node_id"]] = service_name
     for device in runtime_devices:
         adapter_type = device["device_type"]
         adapter = DEVICE_REGISTRY.get(adapter_type)
@@ -109,12 +126,7 @@ def build_compose_bundle(scenario_id: str, scenario: Any, runtime_devices: list[
             config["image"] = device["image_pin"]
         DockerManager._apply_container_security(config, device)
         base = re.sub(r"[^a-zA-Z0-9_-]+", "_", device["node_id"]).strip("_").lower() or "node"
-        service_name = base
-        suffix = 2
-        while service_name in used_service_names:
-            service_name = f"{base}_{suffix}"
-            suffix += 1
-        used_service_names.add(service_name)
+        service_name = service_name_by_node[device["node_id"]]
         # A standalone bundle may run beside the Anvil-managed scenario on the
         # same Docker host. Do not reuse Anvil's ownership labels: lifecycle and
         # reconciliation code intentionally select those labels for cleanup.
@@ -165,6 +177,87 @@ def build_compose_bundle(scenario_id: str, scenario: Any, runtime_devices: list[
                     "retries": health["retries"],
                     "start_period": _compose_duration(health["start_period"]),
                 }
+        needs_protocol_audit = (
+            adapter_type in {"plc-s7", "modbus-tcp"}
+            or (adapter_type == "tcp-gateway"
+                and device.get("config", {}).get("inspect_protocol") == "modbus-tcp")
+        )
+        if needs_protocol_audit:
+            # These runtimes use a durable SQLite queue at a root-owned data
+            # path. Mirror DockerManager's data mount while letting Compose
+            # scope the named volume to this standalone project.
+            volume_name = f"{service_name}_protocol_audit"
+            service.setdefault("volumes", []).append({
+                "type": "volume", "source": volume_name,
+                "target": "/var/lib/anvil/protocol-audit", "read_only": False,
+            })
+            volumes[volume_name] = {"labels": {
+                "anvil.bundle": "true",
+                "anvil.bundle_scenario_id": scenario_id,
+                "anvil.bundle_node_id": device["node_id"],
+                "anvil.purpose": "protocol-audit",
+            }}
+        field_input_bindings = [
+            binding for binding in device.get("config", {}).get("field_bridge", {}).get("bindings", [])
+            if binding.get("direction") == "input"
+        ]
+        if adapter_type in {"plc-s7", "modbus-tcp"} and field_input_bindings:
+            volume_name = f"{service_name}_field_quality"
+            service.setdefault("volumes", []).append({
+                "type": "volume", "source": volume_name,
+                "target": "/var/lib/anvil/field-quality", "read_only": False,
+            })
+            volumes[volume_name] = {"labels": {
+                "anvil.bundle": "true",
+                "anvil.bundle_scenario_id": scenario_id,
+                "anvil.bundle_node_id": device["node_id"],
+                "anvil.purpose": "field-quality",
+            }}
+        if adapter_type == "scada":
+            scada_config = json.loads(service["environment"]["SCADA_CONFIG"])
+            for target in scada_config.get("targets", []):
+                quality_path = target.get("field_quality_path")
+                if not isinstance(quality_path, str):
+                    continue
+                source_service = service_name_by_node.get(target.get("node_id"))
+                source_device = next((item for item in runtime_devices
+                                      if item.get("node_id") == target.get("node_id")), None)
+                has_field_input = bool(source_device and any(
+                    binding.get("direction") == "input" for binding in
+                    source_device.get("config", {}).get("field_bridge", {}).get("bindings", [])
+                ))
+                if not source_service or not has_field_input:
+                    raise ValueError("SCADA field quality path has no matching field-bound protocol source")
+                volume_name = f"{source_service}_field_quality"
+                service.setdefault("volumes", []).append({
+                    "type": "volume", "source": volume_name,
+                    "target": os.path.dirname(quality_path), "read_only": True,
+                })
+                volumes[volume_name] = {"labels": {
+                    "anvil.bundle": "true",
+                    "anvil.bundle_scenario_id": scenario_id,
+                    "anvil.bundle_node_id": target["node_id"],
+                    "anvil.purpose": "field-quality",
+                }}
+        persistent_mounts: list[tuple[str, str]] = []
+        if adapter_type == "plc-s7" and device.get("config", {}).get("retain_logic_state") is True:
+            persistent_mounts.append(("plc-retention", "/var/lib/anvil/retention"))
+        if adapter_type == "scada":
+            scada_config = json.loads(service["environment"]["SCADA_CONFIG"])
+            scada_config["durable_history_path"] = "/var/lib/anvil/scada-history/history.sqlite3"
+            service["environment"]["SCADA_CONFIG"] = json.dumps(scada_config, separators=(",", ":"))
+            persistent_mounts.append(("scada-history", "/var/lib/anvil/scada-history"))
+        for purpose, target in persistent_mounts:
+            volume_name = f"{service_name}_{purpose.replace('-', '_')}"
+            service.setdefault("volumes", []).append({
+                "type": "volume", "source": volume_name, "target": target, "read_only": False,
+            })
+            volumes[volume_name] = {"labels": {
+                "anvil.bundle": "true",
+                "anvil.bundle_scenario_id": scenario_id,
+                "anvil.bundle_node_id": device["node_id"],
+                "anvil.purpose": purpose,
+            }}
         if config.get("ports"):
             service["ports"] = []
             for container_port, binding in config["ports"].items():
@@ -218,6 +311,8 @@ def build_compose_bundle(scenario_id: str, scenario: Any, runtime_devices: list[
         services[service_name] = service
 
     compose = {"name": f"anvil-{scenario_id[:8]}", "services": services, "networks": networks}
+    if volumes:
+        compose["volumes"] = volumes
     declarative = {
         "format": "anvil-scenario", "schema_version": CURRENT_SCENARIO_SCHEMA_VERSION,
         "scenario": {
@@ -243,7 +338,9 @@ def build_compose_bundle(scenario_id: str, scenario: Any, runtime_devices: list[
         "files to the target host, then run docker load -i anvil-images.tar and ./check-images.sh.\n"
         "Start with: docker compose up -d\n"
         "Inspect with: docker compose ps\n"
-        "Stop and remove this bundle's resources with: docker compose down\n\n"
+        "Stop and remove this bundle's containers and networks with: docker compose down\n"
+        "Named protocol-audit, PLC-retention, field-quality, and SCADA-history volumes are preserved by default; remove them only when their data is no longer needed, with: docker compose down -v\n"
+        "Field-quality volumes are writable only by their linked PLC/Modbus container and are mounted read-only in SCADA.\n\n"
         "Compose project-scoped names are used to avoid container and network name collisions.\n"
         "To run beside the original Anvil scenario, pick a free subnet on this host and run,\n"
         "for example: python3 readdress.py --zone default=10.250.0.0/24\n"
@@ -252,8 +349,7 @@ def build_compose_bundle(scenario_id: str, scenario: Any, runtime_devices: list[
         "updates .env. Review .env before starting. Change published host ports there if needed.\n"
         "Networks are internal Docker bridges. Protocol ingress, when explicitly enabled, is "
         "implemented by a dedicated relay attached to the OT zone and Docker default bridge; "
-        "the relay accepts only connections sourced from that bridge gateway. The published "
-        "host IP defaults to loopback and is configurable in .env. Published OT ports, when explicitly enabled, "
+        "the relay accepts only connections sourced from that bridge gateway. Published OT ports, when explicitly enabled, "
         "bind to the explicitly configured host IP (127.0.0.1 by default). Images are referenced by the names configured in this Anvil "
         "instance. pull_policy: never prevents registry pulls; image IDs in the generated lock "
         "file are checked before startup. The bundle does not include "

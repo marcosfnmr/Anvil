@@ -30,8 +30,8 @@ class PlcOperationServiceTests(unittest.TestCase):
             },
         }
 
-    def respond(self, value: bool | float, data_type: str, raw_hex: str) -> None:
-        self.container.exec_run.return_value = SimpleNamespace(exit_code=0, output=json.dumps({"value": value, "data_type": data_type, "raw_hex": raw_hex}).encode())
+    def respond(self, value: bool | float, data_type: str, raw_hex: str, **extra: object) -> None:
+        self.container.exec_run.return_value = SimpleNamespace(exit_code=0, output=json.dumps({"value": value, "data_type": data_type, "raw_hex": raw_hex, **extra}).encode())
 
     def test_reads_each_point_by_running_snap7_client_in_managed_plc(self) -> None:
         self.respond(False, "BOOL", "00")
@@ -41,6 +41,16 @@ class PlcOperationServiceTests(unittest.TestCase):
         self.assertIn("from snap7.client import Client", args[2])
         self.assertIn("client.db_read(int(db), int(offset)", args[2])
         self.assertEqual(args[3], "real")
+
+    def test_read_exposes_source_process_quality_separately_from_communication(self) -> None:
+        self.runtime["config"]["components"] = [self.runtime["config"]["components"][1]]
+        self.respond(3.5, "REAL", "40 60 00 00",
+                     communication={"quality": "good", "process_quality": "fault"},
+                     process_quality="fault")
+        result = read_device_values(self.manager, "scenario", self.runtime)
+        point = result["values"][0]
+        self.assertEqual(point["communication"]["quality"], "good")
+        self.assertEqual(point["process_quality"], "fault")
 
     def test_writes_only_selected_boolean_point_and_returns_value(self) -> None:
         self.respond(True, "BOOL", "04")

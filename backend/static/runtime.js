@@ -38,7 +38,12 @@ export class RuntimePanel {
     this.connection = root.querySelector("#log-connection");
     this.valueStatus = root.querySelector("#value-status");
     this.deviceFilter = root.querySelector("[data-telemetry-device]");
+    this.qualityFilter = root.querySelector("[data-telemetry-quality]");
+    this.searchFilter = root.querySelector("[data-telemetry-search]");
+    this.telemetrySummary = root.querySelector("[data-telemetry-summary]");
     this.deviceFilter?.addEventListener("change", () => this.renderIoMap());
+    this.qualityFilter?.addEventListener("change", () => this.renderIoMap());
+    this.searchFilter?.addEventListener("input", () => this.renderIoMap());
     this.scenarioId = null;
     this.generation = 0;
     this.running = false;
@@ -102,7 +107,8 @@ export class RuntimePanel {
     const captureTab = this.root.querySelector('[data-runtime-tab="capture"]');
     if (captureTab) captureTab.hidden = !this.capabilities.capture;
     const captureView = this.root.querySelector('[data-runtime-view="capture"]');
-    if (captureView) captureView.hidden = !this.capabilities.capture;
+    const selectedTab = this.root.querySelector('[data-runtime-tab].active')?.dataset.runtimeTab || "map";
+    if (captureView) captureView.hidden = !this.capabilities.capture || selectedTab !== "capture";
     for (const selector of ['[data-capture-start]', '[data-capture-export]']) {
       const button = this.root.querySelector(selector);
       if (button) button.hidden = !this.capabilities.capture;
@@ -254,7 +260,7 @@ export class RuntimePanel {
         });
       });
       this.renderIoMap();
-      this.setConnection(this.errors.size ? `No se pueden leer ${this.errors.size} dispositivos. Consulta el detalle de cada señal.` : `Valores actualizados · ${new Date().toLocaleTimeString("es-ES")}`, this.errors.size ? "error" : "live");
+      this.setConnection(this.errors.size ? `${this.errors.size} dispositivos con error` : "En línea", this.errors.size ? "error" : "live");
     } finally {
       if (generation === this.generation) this.refreshing = false;
     }
@@ -263,37 +269,72 @@ export class RuntimePanel {
   renderIoMap() {
     this.onSnapshot({ points: this.points, values: this.values, errors: this.errors, running: this.running });
     if (!this.points.length) {
-      this.ioMap.innerHTML = '<div class="runtime-empty">Añade un PLC S7 o Modbus y guarda para calcular su mapa de señales.</div>';
+      this.ioMap.innerHTML = '<div class="telemetry-empty-state"><span aria-hidden="true">∿</span><strong>Aún no hay señales</strong><p>Añade un PLC S7 o Modbus al escenario para ver sus valores aquí.</p></div>';
+      if (this.telemetrySummary) this.telemetrySummary.textContent = "";
       delete this.ioMap.dataset.signature;
       return;
     }
     const signature = JSON.stringify([this.generation, this.scenarioId, this.points, this.capabilities.write]);
     if (this.ioMap.dataset.signature !== signature) {
       this.ioMap.dataset.signature = signature;
-      this.ioMap.innerHTML = this.points.map((point) => {
-        const key = `${point.node_id}:${point.address}`;
-        return `<article class="io-point">
-          <div class="io-point-address">${escapeHtml(point.address)}</div>
-          <div class="io-point-copy"><strong>${escapeHtml(point.component_name)}</strong><span>${escapeHtml(point.device_name)} · ${escapeHtml(point.data_type)} ${escapeHtml(point.unit || "")}</span></div>
-          <div class="io-point-value"><span data-current-value>—</span><small data-raw-value></small></div>
-          <span class="io-access ${point.access}">${point.access === "read_write" && this.capabilities.write ? "Lectura / escritura" : "Solo lectura"}</span>
-          <p class="point-error" data-point-error hidden></p>
-          ${point.source_node_id ? `<p class="point-error" data-link-status>Entrada remota: ${escapeHtml(this.deviceNames?.get(point.source_node_id) || point.source_node_id)} · ${escapeHtml(point.source_address)}</p>` : ""}
-          <div class="io-controls">
-            <button class="io-action secondary" data-read-node="${escapeHtml(point.node_id)}" aria-label="Leer ${escapeHtml(point.device_name)}" type="button">Leer</button>
-            ${point.access === "read_write" && this.capabilities.write ? `${point.data_type !== "BOOL" ? `<label class="register-editor">Nuevo valor<input type="number" min="0" max="65535" step="1" required data-register-value="${escapeHtml(key)}" aria-label="Nuevo valor de ${escapeHtml(point.component_name)} en ${escapeHtml(point.device_name)}" /></label>` : ""}
-              <button class="io-action" data-write-address="${escapeHtml(point.address)}" data-node-id="${escapeHtml(point.node_id)}" type="button">Escribir</button>` : ""}
-          </div>
-        </article>`;
-      }).join("");
+      const grouped = new Map();
+      this.points.forEach((point, index) => {
+        if (!grouped.has(point.node_id)) grouped.set(point.node_id, []);
+        grouped.get(point.node_id).push({ point, index });
+      });
+      this.ioMap.innerHTML = [...grouped.entries()].map(([nodeId, entries]) => {
+        const name = this.deviceNames?.get(nodeId) || entries[0].point.device_name || nodeId;
+        const type = this.devices.get(nodeId);
+        const protocol = type === "plc-s7" ? "S7" : type === "modbus-tcp" ? "Modbus TCP" : "Dispositivo";
+        const rows = entries.map(({ point, index }) => {
+          const key = `${point.node_id}:${point.address}`;
+          const writable = point.access === "read_write" && this.capabilities.write;
+          return `<article class="io-point" data-point-index="${index}" data-quality="waiting">
+            <div class="telemetry-signal"><strong>${escapeHtml(point.component_name)}</strong></div>
+            <div class="io-point-value"><span data-current-value>—</span></div>
+            <div class="telemetry-state"><span class="telemetry-state-dot" aria-hidden="true"></span><span class="io-quality" data-point-quality>Sin dato</span></div>
+            <details class="io-point-details"><summary aria-label="Acciones para ${escapeHtml(point.component_name)}">Acciones</summary><div class="io-point-detail-body">
+              <p class="point-error" data-point-error hidden></p>
+              ${point.source_node_id ? `<p class="point-error" data-link-status>Origen: ${escapeHtml(this.deviceNames?.get(point.source_node_id) || point.source_node_id)} · ${escapeHtml(point.source_address)}</p>` : ""}
+              <div class="io-point-metadata"><span>Dirección <code>${escapeHtml(point.address)}</code></span><span>Tipo <code>${escapeHtml(point.data_type)}</code></span>${point.unit ? `<span>Unidad <code>${escapeHtml(point.unit)}</code></span>` : ""}<span>Permiso <b class="io-access ${point.access}">${writable ? "Lectura / escritura" : "Solo lectura"}</b></span><span data-point-raw hidden>Valor bruto <code data-raw-value></code></span></div>
+              <div class="io-controls"><button class="io-action secondary" data-read-node="${escapeHtml(point.node_id)}" aria-label="Leer señales de ${escapeHtml(name)}" type="button">Leer</button>
+                ${writable ? `${point.data_type !== "BOOL" ? `<label class="register-editor">Escribir valor<input type="number" min="0" max="65535" step="1" required data-register-value="${escapeHtml(key)}" aria-label="Nuevo valor para ${escapeHtml(point.component_name)}" /></label>` : ""}
+                  <button class="io-action" data-write-address="${escapeHtml(point.address)}" data-node-id="${escapeHtml(point.node_id)}" type="button">Escribir</button>` : ""}</div>
+            </div></details>
+          </article>`;
+        }).join("");
+        return `<section class="telemetry-device-group" data-device-group="${escapeHtml(nodeId)}" aria-label="Señales de ${escapeHtml(name)}">
+          <header class="telemetry-device-heading"><div><strong>${escapeHtml(name)}</strong><span>${protocol}</span></div><small data-visible-count>${entries.length} señales</small></header>
+          <div class="telemetry-device-rows">${rows}</div>
+        </section>`;
+      }).join("") + '<div class="telemetry-empty-state" data-filter-empty hidden><strong>No hay coincidencias</strong><p>Prueba con otra búsqueda o filtro.</p></div>';
     }
-    [...this.ioMap.querySelectorAll(".io-point")].forEach((row, index) => {
-      const point = this.points[index];
-      row.hidden = !!this.deviceFilter?.value && point.node_id !== this.deviceFilter.value;
+    let visibleCount = 0;
+    const visibleByDevice = new Map();
+    [...this.ioMap.querySelectorAll(".io-point")].forEach((row) => {
+      const point = this.points[Number(row.dataset.pointIndex)];
       const key = `${point.node_id}:${point.address}`;
       const current = this.values.get(key);
-      row.querySelector("[data-current-value]").textContent = current && current.communication?.quality !== "waiting" ? (typeof current.value === "boolean" ? (current.value ? "ON" : "OFF") : String(current.value)) : "—";
-      row.querySelector("[data-raw-value]").textContent = current?.raw_hex || "";
+      const reportedQuality = this.errors.has(point.node_id) ? "error" : current?.process_quality === "fault" ? "fault" : current?.communication?.quality || "waiting";
+      const quality = ["good", "stale", "waiting", "error", "fault"].includes(reportedQuality) ? reportedQuality : "waiting";
+      row.dataset.quality = quality;
+      const qualityLabels = { good: "Vigente", stale: "Desfasado", waiting: this.running ? "Esperando" : "Detenido", error: "Error", fault: "Fallo de proceso · lectura congelada" };
+      row.querySelector("[data-point-quality]").textContent = qualityLabels[quality] || "Sin estado";
+      const valueElement = row.querySelector("[data-current-value]");
+      const valueText = current && quality !== "waiting" && quality !== "error" ? (typeof current.value === "boolean" ? (current.value ? "ON" : "OFF") : String(current.value)) : "—";
+      valueElement.textContent = `${valueText}${valueText !== "—" && typeof current?.value !== "boolean" && point.unit ? ` ${point.unit}` : ""}`;
+      const raw = row.querySelector("[data-raw-value]");
+      raw.textContent = current?.raw_hex || "—";
+      row.querySelector("[data-point-raw]").hidden = !current?.raw_hex;
+      const matchesDevice = !this.deviceFilter?.value || point.node_id === this.deviceFilter.value;
+      const matchesQuality = !this.qualityFilter?.value || quality === this.qualityFilter.value;
+      const query = this.searchFilter?.value.trim().toLocaleLowerCase("es") || "";
+      const matchesQuery = !query || `${point.component_name} ${point.device_name} ${point.address}`.toLocaleLowerCase("es").includes(query);
+      row.hidden = !(matchesDevice && matchesQuality && matchesQuery);
+      if (!row.hidden) {
+        visibleCount += 1;
+        visibleByDevice.set(point.node_id, (visibleByDevice.get(point.node_id) || 0) + 1);
+      }
       const error = row.querySelector("[data-point-error]");
       error.hidden = !this.errors.has(point.node_id);
       error.textContent = this.errors.get(point.node_id) || "";
@@ -301,8 +342,8 @@ export class RuntimePanel {
       if (link) {
         const communication = current?.communication;
         link.dataset.quality = communication?.quality || "waiting";
-        const label = { good: "Dato vigente", stale: "Dato obsoleto · se conserva el último valor", waiting: "Esperando la primera lectura" }[communication?.quality] || "Sin lectura del enlace";
-        link.textContent = `${this.deviceNames?.get(point.source_node_id) || point.source_node_id} · ${point.source_address} → ${label}${communication?.error ? ` · ${communication.error}` : ""}`;
+        const label = { good: "vigente", stale: "desfasado", waiting: "esperando", error: "error" }[communication?.quality] || "sin dato";
+        link.textContent = `${this.deviceNames?.get(point.source_node_id) || point.source_node_id} · ${point.source_address} · ${label}${communication?.error ? ` · ${communication.error}` : ""}`;
       }
       row.querySelector("[data-read-node]").disabled = !this.running;
       const button = row.querySelector("[data-write-address]");
@@ -317,6 +358,17 @@ export class RuntimePanel {
         if (document.activeElement !== input) input.value = this.drafts.get(key) ?? current?.value ?? "";
       }
     });
+    this.ioMap.querySelectorAll(".telemetry-device-group").forEach((group) => {
+      const visibleInGroup = visibleByDevice.get(group.dataset.deviceGroup) || 0;
+      group.hidden = visibleInGroup === 0;
+      group.querySelector("[data-visible-count]").textContent = `${visibleInGroup} ${visibleInGroup === 1 ? "señal" : "señales"}`;
+    });
+    if (this.telemetrySummary) {
+      const hasFilter = !!(this.deviceFilter?.value || this.qualityFilter?.value || this.searchFilter?.value.trim());
+      this.telemetrySummary.textContent = hasFilter ? `${visibleCount} de ${this.points.length}` : `${this.points.length} ${this.points.length === 1 ? "señal" : "señales"}`;
+      const empty = this.ioMap.querySelector("[data-filter-empty]");
+      if (empty) empty.hidden = visibleCount > 0;
+    }
   }
 
   async onPanelClick(event) {
@@ -629,10 +681,15 @@ export class RuntimePanel {
       else {
         const events = this.exerciseRun.event_results || [];
         const objectives = this.exerciseRun.objective_results || [];
-        const score = Number.isInteger(this.exerciseRun.score) ? ` · Puntuación ${this.exerciseRun.score}/100` : "";
+        const active = ["running", "paused"].includes(this.exerciseRun.status);
+        const score = Number.isInteger(this.exerciseRun.score)
+          ? ` · Puntuación ${active ? "provisional " : ""}${this.exerciseRun.score}/100` : "";
+        const objectivesSummary = active
+          ? `${objectives.filter((item) => item.progress_state === "met").length} objetivo(s) cumplido(s), ${objectives.filter((item) => item.progress_state === "pending").length} pendiente(s)`
+          : `${objectives.filter((item) => item.passed).length}/${objectives.length} objetivo(s) cumplido(s)`;
         const result = this.exerciseRun.passed === null || this.exerciseRun.passed === undefined
           ? "" : this.exerciseRun.passed ? " · Superado" : " · No superado";
-        this.exerciseResults.innerHTML = `<p>${events.length} evento(s) ejecutado(s), ${objectives.filter((item) => item.passed).length}/${objectives.length} objetivo(s) cumplidos.${score}${result}</p><pre>${escapeHtml(JSON.stringify({ events, objectives }, null, 2))}</pre>`;
+        this.exerciseResults.innerHTML = `<p>${events.length} evento(s) ejecutado(s), ${objectivesSummary}.${score}${result}</p><pre>${escapeHtml(JSON.stringify({ events, objectives }, null, 2))}</pre>`;
       }
     }
   }
@@ -774,6 +831,8 @@ export class RuntimePanel {
 
   reset() {
     if (this.deviceFilter) this.deviceFilter.innerHTML = '<option value="">Todos los dispositivos</option>';
+    if (this.qualityFilter) this.qualityFilter.value = "";
+    if (this.searchFilter) this.searchFilter.value = "";
     clearInterval(this.pollTimer);
     clearTimeout(this.exercisePollTimer);
     this.pollTimer = null;

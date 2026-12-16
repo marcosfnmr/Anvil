@@ -43,7 +43,7 @@ def main() -> int:
             "target": {"kind": "field", "object_id": "valve-1", "port": "command"},
         }
         field_config = {
-            "contract_version": 1,
+            "contract_version": 2,
             "objects": [
                 {"object_id": "valve-1", "type": "valve", "name": "Valve",
                  "initial_state": False, "response_seconds": 0},

@@ -89,7 +89,37 @@ with urllib.request.urlopen(request,timeout=3) as response: print(response.read(
         recovered = request(second, "history/pending?limit=10")
         if timestamp not in [sample["timestamp"] for sample in recovered["samples"]]:
             raise AssertionError("unacknowledged sample did not survive SCADA container recreation")
-        unauthorized = second.exec_run(["python", "-c", r'''import json,urllib.error,urllib.request
+
+        request(second, "history/acknowledge", {"cursor": recovered["cursor"]})
+        overflow_script = r'''import json
+from scada_history import DurableHistory
+store=DurableHistory('/var/lib/anvil/scada-history/history.sqlite3',1000,16777216)
+for index in range(1001): store.append({'timestamp':f'overflow-{index}','values':[]})
+print(json.dumps(store.stats(),sort_keys=True))
+store.close()
+'''
+        overflow = second.exec_run(["python", "-c", overflow_script])
+        if overflow.exit_code:
+            raise RuntimeError(f"SCADA queue overflow probe failed: {overflow.output.decode(errors='replace')}")
+        overflow_stats = json.loads(overflow.output.decode().splitlines()[-1])
+        if overflow_stats != {"dropped_samples": 1, "pending_count": 1000}:
+            raise AssertionError(f"SCADA queue did not account for one dropped sample: {overflow_stats}")
+        second.remove(force=True)
+        containers.remove(second)
+
+        third = start_runtime()
+        deadline = time.monotonic() + 5
+        recovered_overflow = None
+        while time.monotonic() < deadline:
+            recovered_overflow = request(third, "history/pending?limit=10")
+            if recovered_overflow["dropped_samples"] >= 2:
+                break
+            time.sleep(0.05)
+        if not recovered_overflow or recovered_overflow["dropped_samples"] != 2:
+            raise AssertionError(f"SCADA loss counter did not survive runtime recreation: {recovered_overflow}")
+        if recovered_overflow["pending_count"] != 1000:
+            raise AssertionError(f"SCADA queue capacity changed after recreation: {recovered_overflow}")
+        unauthorized = third.exec_run(["python", "-c", r'''import json,urllib.error,urllib.request
 request=urllib.request.Request('http://127.0.0.1:8766/history/acknowledge',data=json.dumps({'cursor':1}).encode(),headers={'Content-Type':'application/json'})
 try:
     urllib.request.urlopen(request,timeout=3)
@@ -98,11 +128,12 @@ except urllib.error.HTTPError as error:
 '''])
         if unauthorized.exit_code or unauthorized.output.strip() != b"403":
             raise AssertionError(f"unauthenticated queue acknowledgement was not rejected: {unauthorized.output!r}")
-        request(second, "history/acknowledge", {"cursor": recovered["cursor"]})
-        after_ack = request(second, "history/pending?limit=10")
+        all_pending = request(third, "history/pending?limit=1000")
+        request(third, "history/acknowledge", {"cursor": all_pending["cursor"]})
+        after_ack = request(third, "history/pending?limit=1000")
         if after_ack["samples"]:
             raise AssertionError(f"acknowledged samples remain pending: {after_ack}")
-        print("PASS: SCADA durable history survived container recreation and cleared after acknowledgement")
+        print("PASS: SCADA durable history and loss counter survived container recreation and cleared after acknowledgement")
         return 0
     finally:
         for container in containers:

@@ -125,6 +125,21 @@ una muestra actual válida. Si se detiene el escenario, el historial persistido
 puede seguir consultándose por SCADA, pero no se debe mostrar como telemetría en
 vivo de la HMI.
 
+Para un punto enlazado a un sensor de campo, la API consulta además el estado
+interno de calidad que el puente del PLC publica por dirección. `process_quality`
+distingue `good`, `fault`, `waiting` y `stale` del estado de comunicación
+protocolaria; el PLC sigue devolviendo el valor real del protocolo, que puede
+ser la última muestra congelada por un fallo inyectado. Las reglas de alarma
+propias de HMI descartan esa muestra como actual y conservan una alarma activa
+como obsoleta hasta que vuelve una lectura válida. Este diagnóstico es metadato
+de Anvil; los clientes S7/Modbus externos no lo reciben por el protocolo.
+La API obtiene este metadato con una operación `exec` fija permitida por el
+Docker Gate. El Gate comprueba el hash exacto del script y limita las
+direcciones consultadas a los bindings de entrada declarados en la
+configuración del PLC/Modbus; no permite ejecutar código arbitrario ni leer
+direcciones de salida. Si esta comprobación no puede completarse, la API debe
+devolver un error visible en lugar de inventar una calidad.
+
 La diferencia con SCADA en Anvil es de papel: HMI representa la estación de
 operación y su sinóptico; el nodo SCADA representa adquisición multi-equipo,
 histórico y alarmas centralizadas. En productos reales estas funciones pueden

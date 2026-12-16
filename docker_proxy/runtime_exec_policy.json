@@ -8,7 +8,7 @@
   },
   {
     "device_type": "plc-s7",
-    "sha256": "8d06cf5bcba7a8d6e68feb57fe335ba4d73cd0c9bcef06993497b7f04199818c",
+    "sha256": "aec233106bd8039767f76b04687984dae6cc3994c2a0fcbaa91d3a7e2b8a56c8",
     "argc": 11,
     "source": "plc_operations.py",
     "constant": "_S7_SCRIPT"
@@ -19,6 +19,20 @@
     "argc": 3,
     "source": "plc_operations.py",
     "constant": "_LINK_STATUS_SCRIPT"
+  },
+  {
+    "device_type": "plc-s7",
+    "sha256": "0ef830aba660b5238d389f95e39fd5949270f41d07bf1d5b428042ab7518c421",
+    "argc": 4,
+    "source": "field_process_quality.py",
+    "constant": "_FIELD_QUALITY_SCRIPT"
+  },
+  {
+    "device_type": "modbus-tcp",
+    "sha256": "0ef830aba660b5238d389f95e39fd5949270f41d07bf1d5b428042ab7518c421",
+    "argc": 4,
+    "source": "field_process_quality.py",
+    "constant": "_FIELD_QUALITY_SCRIPT"
   },
   {
     "device_type": "modbus-tcp",
@@ -40,5 +54,33 @@
     "argc": 5,
     "source": "scada_operations.py",
     "constant": "script"
+  },
+  {
+    "device_type": "plc-s7",
+    "sha256": "d256f2e18e88d96e9f4f4112dde1ab6f7baf34619405e5655bfd2e51d88a0b79",
+    "argc": 7,
+    "source": "docker_manager.py",
+    "constant": "_NETWORK_ROUTE_PROBE_SCRIPT"
+  },
+  {
+    "device_type": "modbus-tcp",
+    "sha256": "d256f2e18e88d96e9f4f4112dde1ab6f7baf34619405e5655bfd2e51d88a0b79",
+    "argc": 7,
+    "source": "docker_manager.py",
+    "constant": "_NETWORK_ROUTE_PROBE_SCRIPT"
+  },
+  {
+    "device_type": "plc-s7",
+    "sha256": "9a62d75971aad7a94b39887b63fe2ae63ab54a03fd5eb21bbd69e8c0645973ea",
+    "argc": 4,
+    "source": "docker_manager.py",
+    "constant": "_FIELD_BINDING_PROBE_SCRIPT"
+  },
+  {
+    "device_type": "modbus-tcp",
+    "sha256": "9a62d75971aad7a94b39887b63fe2ae63ab54a03fd5eb21bbd69e8c0645973ea",
+    "argc": 4,
+    "source": "docker_manager.py",
+    "constant": "_FIELD_BINDING_PROBE_SCRIPT"
   }
 ]

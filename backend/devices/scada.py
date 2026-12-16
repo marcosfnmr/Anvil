@@ -18,7 +18,7 @@ class ScadaDevice(Device):
     description = "Adquisición cíclica S7/Modbus con tendencias y alarmas"
     icon = "SCADA"
     config_model = ScadaConfigInput
-    protocols = ("s7comm-client", "modbus-tcp-client")
+    protocols = ("s7comm-client", "modbus-tcp-client", "modbus-rtu-virtual-client")
     capabilities = ("polling", "history", "threshold-alarms")
     image = os.environ.get("ANVIL_SCADA_IMAGE", "anvil/scada:dev")
 

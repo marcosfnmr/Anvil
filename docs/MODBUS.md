@@ -205,11 +205,11 @@ Los holding/input registers admiten límites opcionales `min_value` y `max_value
 
 No se permiten direcciones repetidas dentro del mismo espacio. Los registros aceptan enteros de 0 a 65535; coils y discrete inputs requieren valores booleanos. Solo se pueden escribir coils y holding registers; discrete inputs e input registers son de solo lectura.
 
-`fault_mode` acepta `none`, `device_failure` (responde con excepción Modbus Device Failure, código 4) o `disconnect` (cierra la conexión sin responder). `fault_probability` acepta un valor entre 0 y 1: 0 desactiva la inyección y 1 (valor predeterminado) mantiene el fallo en cada solicitud, como antes. Los valores intermedios aplican el modo elegido a esa fracción de solicitudes en promedio. `fault_seed` hace reproducible la secuencia al iniciar de nuevo el dispositivo con la misma configuración; las solicitudes comparten una secuencia en el runtime.
+`fault_mode` acepta `none`, `device_failure` (responde con excepción Modbus Device Failure, código 4) o `disconnect`. En TCP, `disconnect` cierra la conexión sin responder; en RTU, omite la respuesta a esa solicitud para provocar un timeout del cliente y mantiene activo el puerto serie virtual. `fault_probability` acepta un valor entre 0 y 1: 0 desactiva la inyección y 1 (valor predeterminado) mantiene el fallo en cada solicitud, como antes. Los valores intermedios aplican el modo elegido a esa fracción de solicitudes en promedio. `fault_seed` hace reproducible la secuencia al iniciar de nuevo el dispositivo con la misma configuración; las solicitudes comparten una secuencia en el runtime.
 
-`response_delay_ms` es el retardo fijo; `response_jitter_ms` configura un retardo adicional pseudoaleatorio entre cero y el máximo. La distribución puede ser determinista, uniforme o normal truncada, con semilla configurable. Retardo, jitter y fallos inducidos se aplican por solicitud en TCP. Son herramientas de prueba de comportamiento, sin garantías de tiempo real. Los modos de fallo afectan también a las lecturas/escrituras de HMI y SCADA. RTU no admite estos perfiles de respuesta TCP.
+`response_delay_ms` es el retardo fijo; `response_jitter_ms` configura un retardo adicional pseudoaleatorio entre cero y el máximo. La distribución puede ser determinista, uniforme o normal truncada, con semilla configurable. Retardo, jitter y fallos inducidos se aplican por solicitud tanto en TCP como en RTU. Son herramientas de prueba de comportamiento, sin garantías de tiempo real. Los modos de fallo afectan también a las lecturas/escrituras de HMI y SCADA que usan el dispositivo.
 
-Para RTU, usa ID de unidad 1–247 y configura baudios nominales (1200–115200). El pseudo-terminal requiere 8N1. El puerto configurado es el extremo TCP raw del túnel serie (por ejemplo 1502), no un listener Modbus TCP. Retardo y fallos inducidos solo se admiten en modo TCP.
+Para RTU, usa ID de unidad 1–247 y configura baudios nominales (1200–115200). El pseudo-terminal requiere 8N1. El puerto configurado es el extremo TCP raw del túnel serie (por ejemplo 1502), no un listener Modbus TCP. El inspector permite configurar retardo, jitter y fallos en ambos transportes; al cambiar de transporte conserva estos valores.
 
 ```json
 {
@@ -269,7 +269,7 @@ Para RTU, el cliente debe usar un puerto serie `socket://` porque el túnel tran
 docker run --rm --network <red-anvil> --entrypoint python anvil/modbus-tcp:dev -c 'from pymodbus.client import ModbusSerialClient; c=ModbusSerialClient("socket://<ip-contenedor>:1502", baudrate=9600, bytesize=8, parity="N", stopbits=1); assert c.connect(); r=c.read_holding_registers(0, count=1, device_id=7); print(r.registers); c.close()'
 ```
 
-El smoke completo crea un dispositivo y un cliente efímero en la misma red privada, prueba FC01–04 para leer los cuatro espacios, FC05/06 para escrituras simples, FC15/16 para escrituras múltiples y FC22/23 sobre holding registers, y confirma que Docker no publicó puertos del host:
+El smoke completo crea un dispositivo y un cliente efímero en la misma red privada, prueba FC01–04 para leer los cuatro espacios, FC05/06 para escrituras simples, FC15/16 para escrituras múltiples, FC22/23 sobre holding registers y FC43/14 para leer identidad, y confirma que Docker no publicó puertos del host. La identidad es estática y declara explícitamente Anvil como simulador; no imita la identidad de un fabricante PLC:
 
 ```bash
 docker build -t anvil/scada:dev -f plc/Dockerfile.scada ./plc
@@ -305,8 +305,12 @@ durables consulta [Auditoría](AUDIT.md).
 
 `integration/modbus_protocol_test.py` arranca el servidor real y lo consulta con
 un cliente Pymodbus. Comprueba FC01–04, FC05/06, FC15/16, FC22 (Mask Write
-Register) y FC23 (Read/Write Multiple Registers) en TCP; el smoke RTU también
-ejercita FC22/23 mediante un cliente serie en otro contenedor. Comprueba además direcciones configuradas
+Register), FC23 (Read/Write Multiple Registers) y FC43/14 (Read Device
+Identification) en TCP; el smoke RTU también ejercita FC22/23 y FC43/14
+mediante un cliente serie en otro contenedor. `integration/modbus_rtu_smoke.py`
+despliega perfiles RTU separados para comprobar retardo+jitter con excepción
+Device Failure, timeout por respuesta omitida y recuperación de la siguiente
+solicitud en el mismo túnel. Comprueba además direcciones configuradas
 en 65535, excepción Illegal Data Address (código 2)
 para huecos y lecturas que rebasan el último registro, retardo+jitter acotados,
 Device Failure (código 4) y desconexión inducida. Puede ejecutarse dentro de la

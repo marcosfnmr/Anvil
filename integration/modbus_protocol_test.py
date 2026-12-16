@@ -13,6 +13,7 @@ from pathlib import Path
 
 from pymodbus.client import ModbusTcpClient
 from pymodbus.exceptions import ConnectionException
+from pymodbus.pdu.mei_message import ReadDeviceInformationRequest
 
 ROOT = Path(__file__).resolve().parents[1]
 PLC_DIR = Path(os.environ.get("ANVIL_PLC_DIR", ROOT / "plc"))
@@ -120,10 +121,29 @@ def run_profile(profile: str, response_delay_ms: int = 0, response_jitter_ms: in
         else:
             assert response is not None and not response.isError(), response
             assert response.bits[0] is False
+            identity = client.execute(False, ReadDeviceInformationRequest(read_code=2, dev_id=5))
+            assert not identity.isError(), identity
+            assert identity.information[0] == b"Anvil", identity.information
+            assert identity.information[1] == b"ANVIL-MODBUS", identity.information
+            assert identity.information[4] == b"Anvil Modbus Simulator", identity.information
             assert elapsed >= response_delay_ms / 1000 - 0.03, (elapsed, response_delay_ms)
             assert elapsed <= (response_delay_ms + response_jitter_ms) / 1000 + 0.15, (
                 elapsed, response_delay_ms, response_jitter_ms,
             )
+            # Exercise additional standard, read-only diagnostic/identity
+            # functions implemented by the pinned PyModbus runtime. Keep
+            # diagnostic subfunction 0x00 (loopback) so the probe cannot
+            # change server state.
+            response = client.read_exception_status(device_id=5)  # FC07
+            assert not response.isError() and 0 <= response.status <= 255, response
+            response = client.diag_query_data(b"anvil", device_id=5)  # FC08/00
+            assert not response.isError() and response.message == b"anvil", response
+            response = client.diag_get_comm_event_counter(device_id=5)  # FC11
+            assert not response.isError() and response.status and response.count >= 0, response
+            response = client.diag_get_comm_event_log(device_id=5)  # FC12
+            assert not response.isError() and response.status, response
+            response = client.report_device_id(device_id=5)  # FC17
+            assert not response.isError() and b"Anvil" in response.identifier, response
             assert client.read_holding_registers(7, count=1, device_id=5).registers == [120]
             assert client.read_input_registers(3, count=1, device_id=5).registers == [42]
             assert client.read_discrete_inputs(2, count=1, device_id=5).bits[0] is True
@@ -168,7 +188,7 @@ def run_profile(profile: str, response_delay_ms: int = 0, response_jitter_ms: in
             assert not response.isError(), response
             assert response.function_code == 23, response
             assert response.registers == [305, 306], response
-            print(f"TCP integration OK: FC01-06, FC15/16, FC22 and FC23; "
+            print(f"TCP integration OK: FC01-08, FC11/12, FC15/16, FC17, FC22/23 and FC43/14; "
                   f"{elapsed * 1000:.0f} ms observed, fixed={response_delay_ms} ms, jitter_max={response_jitter_ms} ms")
     finally:
         client.close()

@@ -15,7 +15,9 @@ from docker.errors import APIError, ImageNotFound, NotFound
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from services.docker_manager import DockerManager, DockerManagerError, _docker_error_message  # noqa: E402
+from services.docker_manager import (  # noqa: E402
+    DockerManager, DockerManagerError, _docker_error_message, _positive_float_setting,
+)
 
 
 class DockerManagerTests(unittest.TestCase):
@@ -30,7 +32,10 @@ class DockerManagerTests(unittest.TestCase):
             "anvil.role": "tcp-gateway", "anvil.scenario_id": "scenario-id",
             "anvil.route_inspect_protocol": "modbus-tcp",
         }
-        container.attrs = {"Config": {"Env": [f"ANVIL_TCP_GATEWAY_CONTROL_TOKEN={token}"]}}
+        container.attrs = {
+            "Config": {"Env": [f"ANVIL_TCP_GATEWAY_CONTROL_TOKEN={token}"]},
+            "State": {"StartedAt": "2026-10-26T10:00:00Z"},
+        }
         client.containers.list.return_value = [container]
         client.api.exec_create.return_value = {"Id": "exec-1"}
         client.api.exec_start.return_value = (b'{"ok":true,"active_rules":1}\n', b"")
@@ -42,7 +47,13 @@ class DockerManagerTests(unittest.TestCase):
             "scenario-id", "__anvil_route_modbus-route", [rule],
         )
 
-        self.assertEqual(result, {"ok": True, "active_rules": 1})
+        self.assertEqual(result, {
+            "ok": True, "active_rules": 1,
+            "runtime_identity": {"container_id": "a" * 64, "started_at": "2026-10-26T10:00:00Z"},
+        })
+        self.assertEqual(DockerManager(client=client).modbus_route_runtime_identity(
+            "scenario-id", "__anvil_route_modbus-route",
+        ), {"container_id": "a" * 64, "started_at": "2026-10-26T10:00:00Z"})
         client.api.exec_create.assert_called_once_with(
             "a" * 64,
             cmd=["python", "tcp_route_control.py", "set", json.dumps([rule], separators=(",", ":"))],
@@ -141,13 +152,14 @@ class DockerManagerTests(unittest.TestCase):
         container.attrs = {"Config": {"Env": ["ANVIL_PROTOCOL_AUDIT_ACK_TOKEN=" + "x" * 43]}}
         container.exec_run.return_value = Mock(
             exit_code=0,
-            output=b'{"events":[{"id":1,"line":"audit"}],"cursor":1,"dropped_events":0,"pending_count":1}',
+            output=b'{"events":[{"id":1,"line":"audit"}],"cursor":1,"dropped_events":0,"pending_count":1,"queue_generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',
         )
         client.containers.list.return_value = [container]
         manager = DockerManager(client=client)
 
         batch = manager.read_protocol_audit_queue(scenario_id, "plc-1", limit=1000)
         self.assertEqual(batch["events"][0]["id"], 1)
+        self.assertEqual(batch["queue_generation"], "a" * 32)
         container.exec_run.assert_called_once_with(
             ["python", "protocol_audit.py", "pending", "1000"],
             stdout=True, stderr=True, demux=False, user="65534:65534", workdir="/app",
@@ -164,6 +176,12 @@ class DockerManagerTests(unittest.TestCase):
             output=b'{"events":[{"id":2,"line":"audit"}],"cursor":3,"dropped_events":0,"pending_count":1}',
         )
         with self.assertRaisesRegex(DockerManagerError, "invalid cursor"):
+            manager.read_protocol_audit_queue(scenario_id, "plc-1")
+        container.exec_run.return_value = Mock(
+            exit_code=0,
+            output=b'{"events":[],"cursor":3,"dropped_events":0,"pending_count":0,"queue_generation":"reset"}',
+        )
+        with self.assertRaisesRegex(DockerManagerError, "invalid batch"):
             manager.read_protocol_audit_queue(scenario_id, "plc-1")
 
     def test_scada_gets_a_private_durable_history_volume(self) -> None:
@@ -192,6 +210,70 @@ class DockerManagerTests(unittest.TestCase):
         self.assertEqual(scada_config["durable_history_capacity"], 100_000)
         self.assertEqual(scada_config["durable_history_max_bytes"], 134_217_728)
         self.assertRegex(created["environment"]["SCADA_HISTORY_ACK_TOKEN"], r"^[A-Za-z0-9_-]{43}$")
+
+    def test_field_bound_protocol_source_gets_private_quality_volume(self) -> None:
+        from services.docker_manager import _field_quality_volume_name
+
+        scenario_id = "12345678-1234-4234-8234-123456789abc"
+        client = Mock()
+        client.volumes.get.side_effect = NotFound("missing")
+        client.containers.create.return_value = Mock()
+        runtime = {"node_id": "plc-1", "device_type": "plc-s7", "name": "PLC",
+                   "ip": "172.30.1.10", "config": {"components": [], "field_bridge": {
+                       "quality_path": "/var/lib/anvil/field-quality/links.json",
+                       "bindings": [{"address": "DB1.DBD0", "direction": "input"}],
+                   }}}
+        network = Mock(name="anvil-zone-default")
+        network.name = "anvil-zone-default"
+        DockerManager(client=client)._create_runtime_container(scenario_id, runtime, {"default": network})
+        volumes = {call.kwargs["labels"]["anvil.purpose"]: call.kwargs["labels"]
+                   for call in client.volumes.create.call_args_list}
+        quality = volumes["field-quality"]
+        self.assertEqual(quality["anvil.volume_name"], _field_quality_volume_name(scenario_id, "plc-1"))
+        created = client.containers.create.call_args.kwargs
+        mount = next(item for item in created["mounts"] if item["Target"] == "/var/lib/anvil/field-quality")
+        self.assertFalse(mount["ReadOnly"])
+
+    def test_scada_mounts_target_field_quality_volume_read_only(self) -> None:
+        from services.docker_manager import _field_quality_volume_name
+
+        scenario_id = "12345678-1234-4234-8234-123456789abc"
+        client = Mock()
+        client.volumes.get.side_effect = NotFound("missing")
+        client.containers.create.return_value = Mock()
+        quality_path = "/var/lib/anvil/field-quality/" + "a" * 16 + "/links.json"
+        runtime = {"node_id": "scada-1", "device_type": "scada", "name": "SCADA",
+                   "ip": "172.30.1.10", "config": {"target_node_ids": "plc-1", "targets": [{
+                       "node_id": "plc-1", "device_type": "plc-s7", "host": "172.30.1.11",
+                       "port": 102, "rack": 0, "slot": 1, "tags": [],
+                       "field_quality_path": quality_path,
+                   }]}}
+        network = Mock(name="anvil-zone-default")
+        network.name = "anvil-zone-default"
+        DockerManager(client=client)._create_runtime_container(scenario_id, runtime, {"default": network})
+        created = client.containers.create.call_args.kwargs
+        mount = next(item for item in created["mounts"] if item["Target"] == quality_path.rsplit("/", 1)[0])
+        self.assertTrue(mount["ReadOnly"])
+        self.assertEqual(mount["Source"], _field_quality_volume_name(scenario_id, "plc-1"))
+
+    def test_scenario_cleanup_removes_only_exactly_owned_field_quality_volume(self) -> None:
+        from services.docker_manager import _field_quality_volume_name
+
+        scenario_id, node_id = "12345678-1234-4234-8234-123456789abc", "plc-1"
+        name = _field_quality_volume_name(scenario_id, node_id)
+        owned = Mock(attrs={"Labels": {"anvil.managed": "true", "anvil.purpose": "field-quality",
+                                         "anvil.scenario_id": scenario_id, "anvil.node_id": node_id,
+                                         "anvil.volume_name": name}})
+        owned.name = name
+        foreign = Mock(attrs={"Labels": {"anvil.managed": "true", "anvil.purpose": "field-quality",
+                                           "anvil.scenario_id": scenario_id, "anvil.node_id": node_id,
+                                           "anvil.volume_name": name + "-foreign"}})
+        foreign.name = name + "-foreign"
+        client = Mock()
+        client.volumes.list.return_value = [owned, foreign]
+        DockerManager(client=client).delete_retention_volumes(scenario_id)
+        owned.remove.assert_called_once_with(force=False)
+        foreign.remove.assert_not_called()
 
     def test_scenario_data_cleanup_removes_only_matching_scada_history_volume(self) -> None:
         from services.docker_manager import _scada_history_volume_name
@@ -241,6 +323,24 @@ class DockerManagerTests(unittest.TestCase):
         self.assertRegex(devices[0]["image_pin"], r"^anvil-pinned/[a-f0-9]{12}:[a-f0-9]{64}$")
         image.tag.assert_called_once_with(devices[0]["image_pin"].split(":", 1)[0], "a" * 64)
 
+    def test_image_pinning_checks_the_shared_deadline_between_docker_calls(self) -> None:
+        image_id = "sha256:" + "a" * 64
+        image = Mock(id=image_id, attrs={"Id": image_id, "RepoTags": []})
+        client = Mock()
+        client.ping.return_value = True
+        client.images.get.return_value = image
+        manager = DockerManager(client=client)
+        devices = [{"node_id": "hmi", "device_type": "hmi", "config": {},
+                    "image_ref": "anvil/backend:test"}]
+        timeout_error = DockerManagerError("deployment deadline expired")
+        with patch.object(manager, "_ensure_deployment_time", side_effect=[None, timeout_error]):
+            with self.assertRaisesRegex(DockerManagerError, "deadline expired"):
+                manager.pin_runtime_images(devices, deadline=20.0)
+
+        client.images.get.assert_called_once_with("anvil/backend:test")
+        self.assertNotIn("image_pin", devices[0])
+        image.tag.assert_not_called()
+
     def test_runtime_image_without_registry_digest_can_still_be_pinned_locally(self) -> None:
         image_id = "sha256:" + "a" * 64
         image = Mock(id=image_id, attrs={"Id": image_id, "RepoDigests": []})
@@ -285,12 +385,24 @@ class DockerManagerTests(unittest.TestCase):
     def test_common_docker_deployment_errors_include_actionable_guidance(self) -> None:
         cases = {
             "No such image: anvil/plc-s7:missing": "Construye o descarga la imagen configurada",
+            "unauthorized: authentication required": "Inicia sesión con Docker en el registry",
+            "no matching manifest for linux/arm64/v8 in the manifest list entries": "arquitectura de este host",
+            "standard_init_linux.go: exec user process caused: exec format error": "Comprueba la arquitectura de la imagen",
+            "invalid reference format: repository name must be lowercase": "referencia de imagen no tiene un formato válido",
+            "manifest unknown: manifest unknown": "Comprueba el nombre y la etiqueta configurados",
+            "pull access denied, requested access to the resource is denied": "Comprueba el nombre, la etiqueta y los permisos",
+            "failed to resolve reference docker.io/anvil/plc-s7:dev": "Comprueba el nombre y la etiqueta",
+            "write /var/lib/docker/tmp: no space left on device": "Comprueba el espacio libre del host",
+            "Conflict. The container name \"/anvil-scenario-plc\" is already in use by container \"abc123\"": "Comprueba sus etiquetas y el escenario propietario",
+            "invalid mount config for type bind: bind source path does not exist: /srv/anvil/data": "Comprueba que la ruta del host exista",
+            "invalid mount config: destination path must be absolute": "Comprueba el tipo de montaje",
             "Bind for 0.0.0.0:102 failed: port is already allocated": "configura otro puerto externo",
             "Pool overlaps with other one on this address space": "subred distinta",
             "Cannot connect to the Docker daemon": "daemon y el gateway Docker",
             "permission denied while connecting to docker.sock": "permisos del socket/daemon configurado",
             "network has active endpoints": "contenedores conectados",
-            "endpoint with name plc-1 already exists": "elimina el recurso Anvil huérfano",
+            "network not found: anvil-scenario-zone": "reconcilie la red administrada del escenario",
+            "endpoint with name plc-1 already exists": "conserva recursos externos",
         }
         for detail, guidance in cases.items():
             with self.subTest(detail=detail):
@@ -336,6 +448,78 @@ class DockerManagerTests(unittest.TestCase):
 
         self.assertIn("startup still pending", str(raised.exception))
         self.assertIn("revisa los logs del contenedor", str(raised.exception))
+
+    def test_deployment_deadline_returns_remaining_time_and_reports_configured_limit(self) -> None:
+        manager = DockerManager(client=Mock())
+        with patch("services.docker_manager.time.monotonic", return_value=101.0):
+            self.assertEqual(manager._ensure_deployment_time(110.0), 9.0)
+        with patch("services.docker_manager._DEPLOY_TIMEOUT_SECONDS", 5.0), \
+                patch("services.docker_manager.time.monotonic", return_value=111.0):
+            with self.assertRaisesRegex(DockerManagerError, "límite de 5 segundos"):
+                manager._ensure_deployment_time(110.0)
+
+    def test_deployment_timeout_setting_requires_a_positive_finite_number(self) -> None:
+        for value in ("0", "-1", "nan", "inf", "invalid"):
+            with self.subTest(value=value), patch.dict("os.environ", {"ANVIL_TEST_TIMEOUT": value}):
+                with self.assertRaisesRegex(RuntimeError, "positive finite number"):
+                    _positive_float_setting("ANVIL_TEST_TIMEOUT", 300.0)
+        with patch.dict("os.environ", {"ANVIL_TEST_TIMEOUT": "12.5"}):
+            self.assertEqual(_positive_float_setting("ANVIL_TEST_TIMEOUT", 300.0), 12.5)
+
+    def test_deploy_caps_healthcheck_wait_to_remaining_budget(self) -> None:
+        client = Mock()
+        client.containers.list.return_value = []
+        client.networks.list.return_value = []
+        network = client.networks.create.return_value
+        network.name = "anvil-health-budget-scenario"
+        container = Mock()
+        container.id = "container-id"
+        container.name = "anvil-health-budget-hmi"
+        manager = DockerManager(client=client)
+        manager._create_runtime_container = Mock(return_value=container)
+        manager.status = Mock(return_value={"status": "running"})
+        runtime_device = {
+            "node_id": "hmi", "device_type": "hmi", "name": "HMI",
+            "ip": "172.30.112.10", "config": {},
+        }
+
+        with patch.object(manager, "_ensure_deployment_time", return_value=7.0), \
+                patch.object(manager, "_wait_until_healthy") as wait_healthy:
+            manager.deploy("health-budget-scenario", "172.30.112.0/24", [runtime_device])
+
+        wait_healthy.assert_called_once_with(container, timeout_seconds=7.0)
+
+    def test_deployment_deadline_rolls_back_started_containers_and_networks(self) -> None:
+        client = Mock()
+        client.containers.list.return_value = []
+        client.networks.list.return_value = []
+        client.volumes.list.return_value = []
+        network = client.networks.create.return_value
+        network.name = "anvil-deadline-scenario"
+        container = Mock()
+        container.id = "container-id"
+        container.name = "anvil-deadline-plc"
+        manager = DockerManager(client=client)
+        manager._create_runtime_container = Mock(return_value=container)
+
+        def expire_after_start(deadline: float) -> float:
+            del deadline
+            if container.start.called:
+                raise manager._deployment_deadline_error()
+            return 10.0
+
+        runtime_device = {
+            "node_id": "plc-1", "device_type": "plc-s7", "name": "PLC",
+            "ip": "172.30.111.10", "config": {"components": []},
+        }
+        with patch("services.docker_manager._DEPLOY_TIMEOUT_SECONDS", 1.0), \
+                patch.object(manager, "_ensure_deployment_time", side_effect=expire_after_start):
+            with self.assertRaisesRegex(DockerManagerError, "límite de 1 segundo"):
+                manager.deploy("deadline-scenario", "172.30.111.0/24", [runtime_device])
+
+        container.start.assert_called_once_with()
+        container.remove.assert_called_once_with(force=True)
+        network.remove.assert_called_once_with()
 
     def test_empty_docker_error_has_nonempty_diagnostic(self) -> None:
         self.assertIn("sin detalles", _docker_error_message(RuntimeError("")))
@@ -497,12 +681,18 @@ class DockerManagerTests(unittest.TestCase):
         client.ping.return_value = True
         manager = DockerManager(client=client)
         devices = [
-            {"external_access": True, "external_port": 1502},
-            {"external_access": True, "external_port": 1502},
+            {"external_access": True, "external_host_ip": "127.0.0.1", "external_port": 1502},
+            {"external_access": True, "external_host_ip": "127.0.0.1", "external_port": 1502},
         ]
-        with self.assertRaisesRegex(DockerManagerError, "ports must be present and unique"):
+        with self.assertRaisesRegex(DockerManagerError, "bindings must be present and unique by IP and port"):
             manager.deploy("scenario-id", "172.30.1.0/24", devices)
         client.networks.create.assert_not_called()
+
+    def test_same_published_port_is_allowed_on_distinct_host_ips(self) -> None:
+        DockerManager._validate_external_bindings([
+            {"external_access": True, "external_host_ip": "192.0.2.10", "external_port": 1502},
+            {"external_access": True, "external_host_ip": "192.0.2.11", "external_port": 1502},
+        ])
 
     def test_overlapping_subnet_becomes_a_useful_domain_error(self) -> None:
         client = Mock()
@@ -1040,6 +1230,39 @@ class DockerManagerTests(unittest.TestCase):
         capture.logs.assert_called()
         capture.remove.assert_called_once_with(force=True)
 
+    def test_packet_capture_can_be_staged_without_consuming_until_bundle_commit(self) -> None:
+        client = Mock()
+        pcap = b"\xd4\xc3\xb2\xa1" + struct.pack("<HHIIII", 2, 4, 0, 0, 128, 1)
+        capture = Mock()
+        capture.labels = {"anvil.role": "packet-capture", "anvil.capture_id": "capture-2"}
+        capture.status = "running"
+        capture.logs.return_value = base64.b64encode(pcap)
+        client.containers.list.return_value = [capture]
+        manager = DockerManager(client=client)
+
+        result = manager.export_packet_capture("scenario-1", "capture-2", consume=False)
+
+        self.assertEqual(result, pcap)
+        capture.stop.assert_called_once_with(timeout=5)
+        capture.remove.assert_not_called()
+        manager.consume_packet_capture("scenario-1", "capture-2")
+        capture.remove.assert_called_once_with(force=True)
+
+    def test_packet_capture_is_preserved_when_pcap_validation_fails(self) -> None:
+        client = Mock()
+        capture = Mock()
+        capture.labels = {"anvil.role": "packet-capture", "anvil.capture_id": "capture-invalid"}
+        capture.status = "running"
+        capture.logs.return_value = base64.b64encode(b"not a pcap")
+        client.containers.list.return_value = [capture]
+        manager = DockerManager(client=client)
+
+        with self.assertRaisesRegex(DockerManagerError, "classic PCAP"):
+            manager.export_packet_capture("scenario-1", "capture-invalid")
+
+        capture.stop.assert_called_once_with(timeout=5)
+        capture.remove.assert_not_called()
+
     def test_node_lifecycle_acts_only_on_exact_scenario_node(self) -> None:
         client = Mock()
         target = Mock()
@@ -1056,9 +1279,35 @@ class DockerManagerTests(unittest.TestCase):
         target.pause.assert_called_once_with()
         manager.node_lifecycle("scenario-id", "plc-1", "resume")
         target.unpause.assert_called_once_with()
+        manager.node_lifecycle("scenario-id", "plc-1", "stop")
+        target.stop.assert_called_once_with(timeout=5)
+        manager.node_lifecycle("scenario-id", "plc-1", "start")
+        target.start.assert_called_once_with()
         with self.assertRaisesRegex(DockerManagerError, "Expected one managed container"):
             manager.node_lifecycle("scenario-id", "other", "stop")
-        target.stop.assert_not_called()
+
+    def test_destroy_node_removes_only_the_owned_container_and_preserves_scenario_data(self) -> None:
+        client = Mock()
+        target, other = Mock(), Mock()
+        target.labels = {"anvil.managed": "true", "anvil.scenario_id": "scenario-id", "anvil.node_id": "plc-1"}
+        target.status = "running"
+        other.labels = {"anvil.managed": "true", "anvil.scenario_id": "scenario-id", "anvil.node_id": "plc-2"}
+        other.status = "running"
+        client.containers.list.return_value = [target, other]
+        manager = DockerManager(client=client)
+        runtime = {"node_id": "plc-1", "device_type": "plc-s7"}
+
+        manager.destroy_node("scenario-id", runtime)
+
+        target.stop.assert_called_once_with(timeout=5)
+        target.remove.assert_called_once_with(force=False)
+        other.stop.assert_not_called()
+        other.remove.assert_not_called()
+
+    def test_destroy_node_refuses_network_resource_adapters(self) -> None:
+        manager = DockerManager(client=Mock())
+        with self.assertRaisesRegex(DockerManagerError, "Network resource"):
+            manager.destroy_node("scenario-id", {"node_id": "switch", "device_type": "ethernet-switch"})
 
     def test_node_restart_waits_for_recovery_and_reports_failed_health(self) -> None:
         client = Mock()

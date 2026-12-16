@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unittest
 from pathlib import Path
+from urllib.parse import unquote
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +50,42 @@ class SrsTraceabilityTests(unittest.TestCase):
         declared = re.search(r"matriz incluya los (\d+):", source)
         self.assertIsNotNone(declared, "Document the source SRS identifier count")
         self.assertEqual(int(declared.group(1)), len(expected))
+
+    def test_backticked_unit_test_evidence_resolves_to_a_test_file_or_method(self) -> None:
+        source = MATRIX.read_text(encoding="utf-8")
+        test_files = [
+            path
+            for directory in (ROOT / "backend" / "tests", ROOT / "plc" / "tests",
+                              ROOT / "docker_proxy" / "tests")
+            for path in directory.glob("test_*.py")
+        ]
+        module_names = {path.stem for path in test_files}
+        test_sources = [path.read_text(encoding="utf-8") for path in test_files]
+        references = set(re.findall(r"`([^`]+)`", source))
+        identifiers = {
+            identifier
+            for reference in references
+            for identifier in re.findall(r"\btest_[a-zA-Z0-9_]+\b", reference)
+        }
+        missing = sorted(
+            identifier for identifier in identifiers
+            if identifier not in module_names
+            and not any(re.search(rf"\bdef\s+{re.escape(identifier)}\s*\(", text)
+                        for text in test_sources)
+        )
+        self.assertEqual(missing, [], "Backticked unit-test evidence no longer resolves")
+
+    def test_local_evidence_links_resolve_to_repository_files(self) -> None:
+        source = MATRIX.read_text(encoding="utf-8")
+        broken: list[str] = []
+        for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", source):
+            target = target.strip().strip("<>").split("#", 1)[0].split("?", 1)[0]
+            if not target or target.startswith(("http://", "https://", "mailto:", "codex:")):
+                continue
+            path = (MATRIX.parent / unquote(target)).resolve()
+            if not path.is_relative_to(ROOT) or not path.is_file():
+                broken.append(target)
+        self.assertEqual(broken, [], "Broken or out-of-repository local evidence links")
 
 
 if __name__ == "__main__":

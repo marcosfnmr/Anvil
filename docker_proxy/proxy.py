@@ -33,6 +33,26 @@ MAX_BODY = 1_048_576
 INTERACTIVE_EXEC_ROLES = {"attacker", "engineering"}
 RUNTIME_EXEC_POLICY = json.loads(Path(__file__).with_name("runtime_exec_policy.json").read_text())
 
+# Independent upper bounds for Docker Engine create requests. Keep these aligned
+# with backend/services/docker_manager.py; the gateway must enforce them even
+# when its caller is compromised.
+CONTAINER_RESOURCE_LIMITS = {
+    "default": (100_663_296, 500_000_000),
+    "plc-s7": (134_217_728, 500_000_000),
+    "modbus-tcp": (100_663_296, 500_000_000),
+    "field-runtime": (134_217_728, 500_000_000),
+    "scada": (134_217_728, 500_000_000),
+    "hmi": (67_108_864, 250_000_000),
+    "gateway": (67_108_864, 250_000_000),
+    "firewall": (67_108_864, 250_000_000),
+    "attacker-station": (67_108_864, 250_000_000),
+    "engineering-station": (100_663_296, 500_000_000),
+    "protocol-ingress": (67_108_864, 250_000_000),
+    "tcp-gateway": (100_663_296, 500_000_000),
+    "egress-gateway": (100_663_296, 500_000_000),
+}
+CAPTURE_RESOURCE_LIMITS = (67_108_864, 250_000_000)
+
 
 class UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, socket_path: str):
@@ -99,9 +119,48 @@ def _owned_protocol_audit_volume(labels: object) -> bool:
             and labels.get("anvil.volume_name") == expected)
 
 
+def _owned_field_quality_volume(labels: object) -> bool:
+    labels = _labels(labels)
+    scenario = str(labels.get("anvil.scenario_id", ""))
+    node = str(labels.get("anvil.node_id", ""))
+    expected = f"anvil-field-quality-{scenario}-{hashlib.sha256(node.encode()).hexdigest()[:16]}"
+    return (labels.get("anvil.managed") == "true" and labels.get("anvil.purpose") == "field-quality"
+            and bool(SCENARIO_ID.fullmatch(scenario)) and bool(node)
+            and labels.get("anvil.volume_name") == expected)
+
+
 def _owned_data_volume(labels: object) -> bool:
     return (_owned_retention_volume(labels) or _owned_scada_history_volume(labels)
-            or _owned_protocol_audit_volume(labels))
+            or _owned_protocol_audit_volume(labels) or _owned_field_quality_volume(labels))
+
+
+def _field_quality_path(node_id: str) -> str:
+    suffix = hashlib.sha256(node_id.encode()).hexdigest()[:16]
+    return f"/var/lib/anvil/field-quality/{suffix}/links.json"
+
+
+def _filter_owned_volume_response(payload: bytes) -> bytes:
+    """Expose only data volumes whose labels and names match Anvil's ownership contract."""
+    try:
+        response = json.loads(payload)
+    except (ValueError, TypeError):
+        return b'{"Volumes":[],"Warnings":[]}'
+    if not isinstance(response, dict):
+        return b'{"Volumes":[],"Warnings":[]}'
+    volumes = response.get("Volumes")
+    if not isinstance(volumes, list):
+        response["Volumes"] = []
+    else:
+        response["Volumes"] = [
+            volume for volume in volumes
+            if isinstance(volume, dict)
+            and isinstance(volume.get("Name"), str)
+            and volume.get("Name") == _labels(volume.get("Labels")).get("anvil.volume_name")
+            and _owned_data_volume(volume.get("Labels"))
+        ]
+    if not isinstance(response.get("Warnings"), list):
+        response["Warnings"] = []
+    return json.dumps(response).encode()
 
 
 def _is_ip_address(value: str) -> bool:
@@ -175,6 +234,53 @@ class DockerGate:
             return False
         if kind == "field-runtime":
             return cmd[3] in {"snapshot", "control"}
+        if digest == "0ef830aba660b5238d389f95e39fd5949270f41d07bf1d5b428042ab7518c421":
+            if kind not in {"plc-s7", "modbus-tcp"} or len(cmd) != 4:
+                return False
+            try:
+                requested = json.loads(cmd[3])
+                env = dict(item.split("=", 1) for item in (inspected.get("Config", {}).get("Env") or [])
+                           if isinstance(item, str) and "=" in item)
+                config_key = "PLC_CONFIG" if kind == "plc-s7" else "MODBUS_CONFIG"
+                device_config = json.loads(env[config_key])
+                allowed = {item["address"] for item in device_config.get("field_bridge", {}).get("bindings", [])
+                           if item.get("direction") == "input" and isinstance(item.get("address"), str)}
+                return (isinstance(requested, list) and len(requested) <= 512
+                        and len(requested) == len(set(requested))
+                        and all(isinstance(address, str) and address in allowed for address in requested))
+            except (KeyError, TypeError, ValueError):
+                return False
+        if digest == "d256f2e18e88d96e9f4f4112dde1ab6f7baf34619405e5655bfd2e51d88a0b79":
+            if len(cmd) != 7 or cmd[3] not in {"s7", "modbus-tcp", "tcp", "field-http"}:
+                return False
+            try:
+                address = ip_address(cmd[4])
+                port = int(cmd[5])
+                options = json.loads(cmd[6])
+                if (not address.is_private or address.is_loopback or address.is_link_local
+                        or not 1 <= port <= 65535 or not isinstance(options, dict)):
+                    return False
+                if cmd[3] == "s7":
+                    return (kind == "plc-s7" and set(options) <= {"rack", "slot"}
+                            and type(options.get("rack", 0)) is int and 0 <= options.get("rack", 0) <= 7
+                            and type(options.get("slot", 1)) is int and 0 <= options.get("slot", 1) <= 31)
+                if cmd[3] == "modbus-tcp":
+                    return (kind == "modbus-tcp" and set(options) <= {"unit_id"}
+                            and type(options.get("unit_id", 1)) is int and 0 <= options.get("unit_id", 1) <= 255)
+                return cmd[3] in {"tcp", "field-http"} and not options
+            except (ValueError, TypeError):
+                return False
+        if digest == "9a62d75971aad7a94b39887b63fe2ae63ab54a03fd5eb21bbd69e8c0645973ea":
+            try:
+                bindings = json.loads(cmd[3])
+                return (isinstance(bindings, list) and len(bindings) <= 512
+                        and all(isinstance(item, dict)
+                                and set(item) == {"address", "field_id", "field_port"}
+                                and all(isinstance(value, str) and 0 < len(value) <= 256
+                                        for value in item.values())
+                                for item in bindings))
+            except (ValueError, TypeError):
+                return False
         if kind == "scada":
             path = urlsplit(cmd[3])
             return (not path.scheme and not path.netloc and path.path in {
@@ -279,6 +385,11 @@ class DockerGate:
 
     def _tcp_gateway_container_valid(self, inspected: dict) -> bool:
         config = inspected.get("Config") if isinstance(inspected.get("Config"), dict) else {}
+        return self._tcp_gateway_config_valid(config)
+
+    def _tcp_gateway_config_valid(self, config: dict) -> bool:
+        if not isinstance(config, dict):
+            return False
         labels = _labels(config.get("Labels"))
         env = config.get("Env") or []
         env_values = dict(item.split("=", 1) for item in env if isinstance(item, str) and "=" in item)
@@ -414,7 +525,7 @@ class DockerGate:
                     or volume.get("Name") != labels.get("anvil.volume_name")
                     or volume.get("Driver", "local") != "local"
                     or volume.get("DriverOpts") not in (None, {}) or not _owned_data_volume(labels)):
-                return False, "Only owned Anvil PLC retention, SCADA history, or protocol audit volumes with the local driver can be created"
+                return False, "Only owned Anvil PLC retention, SCADA history, protocol audit, or field quality volumes with the local driver can be created"
             return True, ""
         volume_match = re.fullmatch(r"/volumes/([^/]+)", path)
         if volume_match and method in {"GET", "DELETE"} and inspect_resource:
@@ -426,7 +537,7 @@ class DockerGate:
                 # Let Docker return 404 for a well formed, absent managed name.
                 # The SDK needs that response before creating a new data volume.
                 candidate = re.fullmatch(
-                    r"anvil-(?:retain|scada-history|protocol-audit)-(.+)-[0-9a-f]{16}",
+                    r"anvil-(?:retain|scada-history|protocol-audit|field-quality)-(.+)-[0-9a-f]{16}",
                     volume_match.group(1),
                 )
                 if candidate and SCENARIO_ID.fullmatch(candidate.group(1)):
@@ -766,6 +877,10 @@ class DockerGate:
                 if not valid_ingress:
                     return False, "Protocol ingress must use its fixed relay profile and one same-scenario S7/Modbus destination"
             host = config.get("HostConfig") if isinstance(config.get("HostConfig"), dict) else {}
+            resource_kind = labels.get("anvil.device_type", "default")
+            resource_limits = (CAPTURE_RESOURCE_LIMITS if is_capture else
+                               CONTAINER_RESOURCE_LIMITS.get(resource_kind,
+                                                             CONTAINER_RESOURCE_LIMITS["default"]))
             configured_runtime_ref = labels.get("anvil.image_reference") or config.get("Image")
             proxy_role = labels.get("anvil.role") in {
                 "tcp-gateway", "protocol-ingress", "egress-gateway"
@@ -791,9 +906,70 @@ class DockerGate:
                 matches = [item for item in retention_mounts
                            if isinstance(item, dict) and item.get("Target") == target]
                 return matches[0] if len(matches) == 1 else {}
+            def valid_field_quality_mount(node_id: str, target: str, read_only: bool) -> bool:
+                mount = mount_at(target)
+                volume = inspect_resource("volume", mount.get("Source", "")) if inspect_resource and isinstance(mount, dict) else None
+                volume_labels = _labels((volume or {}).get("Labels"))
+                expected_name = f"anvil-field-quality-{labels.get('anvil.scenario_id')}-{hashlib.sha256(node_id.encode()).hexdigest()[:16]}"
+                return (
+                    set(mount) == {"Type", "Source", "Target", "ReadOnly"}
+                    and mount.get("Type") == "volume" and mount.get("Target") == target
+                    and mount.get("ReadOnly") is read_only
+                    and mount.get("Source") == expected_name
+                    and _owned_field_quality_volume(volume_labels)
+                    and volume_labels.get("anvil.scenario_id") == labels.get("anvil.scenario_id")
+                    and volume_labels.get("anvil.node_id") == node_id
+                    and volume_labels.get("anvil.volume_name") == expected_name
+                    and (volume or {}).get("Name") == expected_name
+                )
             retained_plc = False
             retained_scada = False
             retained_protocol_audit = False
+            retained_field_quality = True
+            field_quality_mount_targets: set[str] = set()
+            device_type = labels.get("anvil.device_type")
+            if device_type in {"plc-s7", "modbus-tcp"}:
+                try:
+                    protocol_config = json.loads(env_values.get("PLC_CONFIG" if device_type == "plc-s7" else "MODBUS_CONFIG", "{}"))
+                    input_bindings = [binding for binding in protocol_config.get("field_bridge", {}).get("bindings", [])
+                                      if isinstance(binding, dict) and binding.get("direction") == "input"]
+                    quality_label = labels.get("anvil.field_quality_buffer") == "true"
+                    node_id = str(labels.get("anvil.node_id", ""))
+                    retained_field_quality = (quality_label == bool(input_bindings)
+                                              and (not input_bindings or valid_field_quality_mount(
+                                                  node_id, "/var/lib/anvil/field-quality", False)))
+                    if input_bindings:
+                        field_quality_mount_targets.add("/var/lib/anvil/field-quality")
+                except (TypeError, ValueError, KeyError, AttributeError):
+                    retained_field_quality = False
+            elif device_type == "scada":
+                try:
+                    scada_config = json.loads(env_values.get("SCADA_CONFIG", "{}"))
+                    expected_quality_targets = set()
+                    for target_config in scada_config.get("targets", []):
+                        quality_path = target_config.get("field_quality_path")
+                        addresses = target_config.get("field_quality_addresses")
+                        if quality_path is None and addresses is None:
+                            continue
+                        target_node_id = target_config.get("node_id")
+                        if (not isinstance(target_node_id, str) or not target_node_id
+                                or quality_path != _field_quality_path(target_node_id)
+                                or not isinstance(addresses, list) or not addresses
+                                or any(not isinstance(address, str) or not address for address in addresses)
+                                or len(addresses) != len(set(addresses))):
+                            retained_field_quality = False
+                            break
+                        mount_target = os.path.dirname(quality_path)
+                        if mount_target in expected_quality_targets or not valid_field_quality_mount(
+                                target_node_id, mount_target, True):
+                            retained_field_quality = False
+                            break
+                        expected_quality_targets.add(mount_target)
+                    field_quality_mount_targets.update(expected_quality_targets)
+                except (TypeError, ValueError, KeyError, AttributeError):
+                    retained_field_quality = False
+            elif labels.get("anvil.field_quality_buffer") == "true":
+                retained_field_quality = False
             if labels.get("anvil.retain_logic_state") == "true":
                 try:
                     plc_config = json.loads(env_values.get("PLC_CONFIG", "{}"))
@@ -854,7 +1030,7 @@ class DockerGate:
                              or (device_type == "modbus-tcp" and configured_runtime_ref in self.modbus_images
                                  and modbus_config.get("transport", "tcp") in {"tcp", "rtu"})
                              or (device_type == "tcp-gateway" and configured_runtime_ref in self.plc_images
-                                 and self._tcp_gateway_container_valid(inspected)
+                                 and self._tcp_gateway_config_valid(config)
                                  and labels.get("anvil.route_inspect_protocol") == "modbus-tcp"))
                         and set(mount) == {"Type", "Source", "Target", "ReadOnly"}
                         and mount.get("Type") == "volume"
@@ -877,11 +1053,13 @@ class DockerGate:
                 expected_mount_targets.add("/var/lib/anvil/scada-history")
             if retained_protocol_audit:
                 expected_mount_targets.add("/var/lib/anvil/protocol-audit")
+            expected_mount_targets.update(field_quality_mount_targets)
             actual_mount_targets = [item.get("Target") for item in retention_mounts if isinstance(item, dict)]
             mounts_valid = (
                 len(retention_mounts) == len(actual_mount_targets)
                 and len(actual_mount_targets) == len(set(actual_mount_targets))
                 and set(actual_mount_targets) == expected_mount_targets
+                and retained_field_quality
             )
             if is_egress and host.get("PortBindings"):
                 return False, "Egress gateway ports must remain private to the scenario networks"
@@ -900,8 +1078,11 @@ class DockerGate:
                     or host.get("PidMode") == "host"
                     or (host.get("NetworkMode") == "host"
                         and not (is_capture and labels.get("anvil.capture_scope") == "segment"))
-                    or not isinstance(host.get("Memory"), int) or host.get("Memory") <= 0
-                    or not isinstance(host.get("NanoCpus"), int) or host.get("NanoCpus") <= 0
+                    or resource_limits is None
+                    or not isinstance(host.get("Memory"), int)
+                    or not 0 < host.get("Memory") <= resource_limits[0]
+                    or not isinstance(host.get("NanoCpus"), int)
+                    or not 0 < host.get("NanoCpus") <= resource_limits[1]
                     or not isinstance(host.get("PidsLimit"), int) or not 1 <= host.get("PidsLimit") <= 32):
                 return False, "Container does not meet Anvil's enforced runtime security policy"
             if not is_capture and (not isinstance(hostname, str) or not DNS_LABEL.fullmatch(hostname)
@@ -1195,6 +1376,47 @@ class DockerGate:
                 }
                 if attached_zones != {labels.get("anvil.route_source_zone"), labels.get("anvil.route_target_zone")}:
                     return False, "TCP route gateway endpoints must be exactly its declared source and target zones"
+
+                def route_endpoint_matches_node(zone_id: str, node_id: str, address: str) -> bool:
+                    matches = []
+                    for network_name, endpoint in endpoints.items():
+                        network = inspect_resource("network", network_name) if inspect_resource else None
+                        network_labels = _labels((network or {}).get("Labels"))
+                        if (network_labels.get("anvil.zone_id") != zone_id
+                                or network_labels.get("anvil.scenario_id") != labels.get("anvil.scenario_id")):
+                            continue
+                        for container_id, attachment in ((network or {}).get("Containers") or {}).items():
+                            if not isinstance(attachment, dict):
+                                continue
+                            attached_ip = str(attachment.get("IPv4Address", "")).split("/", 1)[0]
+                            if attached_ip == address:
+                                matches.append((network_name, network, container_id, attachment))
+                    if len(matches) != 1 or not inspect_resource:
+                        return False
+                    network_name, network, container_id, attachment = matches[0]
+                    target = inspect_resource("container", container_id)
+                    target_config = (target or {}).get("Config") or {}
+                    target_labels = _labels(target_config.get("Labels"))
+                    target_networks = ((target or {}).get("NetworkSettings") or {}).get("Networks") or {}
+                    matching_network = next((entry for entry in target_networks.values()
+                                             if isinstance(entry, dict)
+                                             and entry.get("NetworkID") == network.get("Id")), None)
+                    return bool(
+                        target and _owned(target_labels)
+                        and target_labels.get("anvil.scenario_id") == labels.get("anvil.scenario_id")
+                        and target_labels.get("anvil.node_id") == node_id
+                        and target_labels.get("anvil.zone_id", "default") == zone_id
+                        and (target.get("State") or {}).get("Status") == "running"
+                        and matching_network is not None
+                        and str(matching_network.get("IPAddress", "")).split("/", 1)[0] == address
+                        and str(attachment.get("IPv4Address", "")).split("/", 1)[0] == address
+                    )
+
+                if (not route_endpoint_matches_node(labels.get("anvil.route_source_zone", ""),
+                                                    labels.get("anvil.route_source_node_id", ""), source_ip)
+                        or not route_endpoint_matches_node(labels.get("anvil.route_target_zone", ""),
+                                                           labels.get("anvil.route_target_node_id", ""), target_ip)):
+                    return False, "TCP route source and destination must match running nodes in the declared scenario zones"
             if labels.get("anvil.role") == "protocol-ingress":
                 private_networks = [name for name in endpoints if name != "bridge"]
                 # Docker attaches the default bridge implicitly from
@@ -1431,8 +1653,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and path == "/health":
             self._send(200, b'{"status":"ok"}')
             return
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length < 0 or length > MAX_BODY:
+        # The gateway only accepts fixed-length request bodies. Do not let
+        # ambiguous HTTP framing reach the Docker API or leave unread bytes on
+        # a keep-alive connection.
+        content_lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None or len(content_lengths) > 1:
+            self._send(400, b'{"message":"unsupported or ambiguous request framing"}')
+            return
+        raw_length = content_lengths[0].strip() if content_lengths else "0"
+        if not raw_length.isascii() or not raw_length.isdecimal():
+            self._send(400, b'{"message":"invalid Content-Length"}')
+            return
+        max_body_text = str(MAX_BODY)
+        if len(raw_length) > len(max_body_text) or (
+                len(raw_length) == len(max_body_text) and raw_length > max_body_text):
+            self._send(413, b'{"message":"request body is too large"}')
+            return
+        length = int(raw_length)
+        if length > MAX_BODY:
             self._send(413, b'{"message":"request body is too large"}')
             return
         body = self.rfile.read(length) if length else b""
@@ -1449,6 +1687,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             response = self._upstream(self.command, path + ("?" + split.query if split.query else ""), body, headers)
             payload = response.read()
+            if self.command == "GET" and path == "/volumes" and response.status == 200:
+                payload = _filter_owned_volume_response(payload)
             if self.command == "GET" and path in {"/containers/json", "/networks"} and response.status == 200:
                 try:
                     resources = json.loads(payload)

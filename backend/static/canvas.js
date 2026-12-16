@@ -1,7 +1,8 @@
 import { MapViewport } from "./map-viewport.js?v=field-live-3";
-import { ProcessMap } from "./process-map.js?v=canvas-links-live-20261013";
+import { ProcessMap } from "./process-map.js?v=complete-plc-logic-links-20261026";
 import { getNodeType } from "./nodes/registry.js?v=field-live-3";
-import { s7Signals } from "./components/remote_input.js?v=field-live-3";
+import { s7Signals } from "./components/remote_input.js?v=s7-explicit-addresses-1";
+import { resourceWarnings } from "./resource-alerts.js?v=runtime-resource-warnings-20261016";
 
 function clone(value) {
   return globalThis.structuredClone
@@ -324,6 +325,28 @@ export class ScenarioCanvas {
         indicator.title = detail ? `${label}: ${detail}` : `Estado del contenedor: ${label}`;
         indicator.setAttribute("aria-label", indicator.title);
       }
+      const errorNotice = element.querySelector("[data-runtime-error]");
+      const runtimeError = runtime?.health_error || runtime?.runtime_error;
+      if (errorNotice) {
+        errorNotice.hidden = !runtimeError;
+        errorNotice.textContent = runtimeError || "";
+        if (runtimeError) errorNotice.setAttribute("role", "status");
+        else errorNotice.removeAttribute("role");
+      }
+      let resourceNotice = element.querySelector("[data-resource-warning]");
+      const resourceWarning = resourceWarnings(runtime).join(" · ");
+      if (resourceWarning) {
+        if (!resourceNotice) {
+          resourceNotice = document.createElement("p");
+          resourceNotice.className = "node-resource-warning";
+          resourceNotice.dataset.resourceWarning = "";
+          resourceNotice.setAttribute("role", "status");
+          element.querySelector(".drawflow_content_node")?.append(resourceNotice);
+        }
+        if (resourceNotice.textContent !== resourceWarning) resourceNotice.textContent = resourceWarning;
+      } else {
+        resourceNotice?.remove();
+      }
       let metrics = element.querySelector("[data-runtime-metrics]");
       if (runtime && runtime.status !== "missing") {
         if (!metrics) {
@@ -338,23 +361,24 @@ export class ScenarioCanvas {
         const limitMemory = runtime.memory_limit_bytes === null || runtime.memory_limit_bytes === undefined
           ? "—" : (runtime.memory_limit_bytes / 1048576).toFixed(1);
         const memory = `${usedMemory}/${limitMemory} MiB`;
-        const cpu = runtime.cpu_percent === null || runtime.cpu_percent === undefined
-          ? "—" : `${runtime.cpu_percent.toFixed(1)} %`;
+        const cpu = typeof runtime.cpu_percent === "number" && Number.isFinite(runtime.cpu_percent)
+          ? `${runtime.cpu_percent.toFixed(1)} %` : "—";
         const pids = runtime.pids === null || runtime.pids === undefined ? "—" : String(runtime.pids);
         const sampledAt = runtime.resource_metrics_sampled_at
           ? Date.parse(runtime.resource_metrics_sampled_at) : NaN;
-        const sampleAge = Number.isFinite(sampledAt)
+        const hasValidSampledAt = Number.isFinite(sampledAt);
+        const sampleAge = hasValidSampledAt
           ? `${Math.max(0, Math.floor((Date.now() - sampledAt) / 1000))} s`
           : null;
         const metricState = runtime.resource_metrics_status === "good"
-          ? `muestra hace ${sampleAge ?? "—"}`
+          ? (hasValidSampledAt ? `muestra hace ${sampleAge}` : "hora de muestra no disponible")
           : runtime.resource_metrics_status === "unavailable" ? "métricas no disponibles"
             : runtime.resource_metrics_status === "missing" ? "runtime ausente"
               : runtime.resource_metrics_status === "not_applicable" ? "sin contenedor"
                 : "sin muestra";
         const metricSummary = `CPU ${cpu} · Mem ${memory} · Proc. ${pids} · ${metricState}`;
         metrics.textContent = metricSummary;
-        metrics.title = runtime.resource_metrics_sampled_at
+        metrics.title = hasValidSampledAt
           ? `${metricSummary} (UTC ${new Date(sampledAt).toISOString()})` : metricSummary;
         metrics.setAttribute("aria-label", metricSummary);
       } else if (metrics) {

@@ -122,11 +122,48 @@ def _parse_interception_line(line: str) -> dict[str, Any] | None:
 def ingest_container_lines(session: Session, scenario_id: str, node_id: str,
                            lines: list[str], protocol: str = "modbus", *,
                            dropped_events: int | None = None,
-                           queue_events: list[dict[str, Any]] | None = None) -> int:
+                           queue_events: list[dict[str, Any]] | None = None,
+                           queue_generation: str | None = None,
+                           queue_cursor: int | None = None) -> int:
     """Idempotently append writes/failures from a bounded ordered log snapshot."""
     cursor = session.get(ScenarioProtocolTraceCursor, (scenario_id, node_id))
     if cursor is None:
         cursor = ScenarioProtocolTraceCursor(scenario_id=scenario_id, node_id=node_id)
+    if queue_generation is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", queue_generation):
+            raise ValueError("protocol audit queue generation is invalid")
+        generation_changed = bool(cursor.queue_generation and cursor.queue_generation != queue_generation)
+        legacy_cursor_reset = bool(
+            not cursor.queue_generation and queue_cursor is not None
+            and cursor.last_queue_id > queue_cursor
+        )
+        if generation_changed or legacy_cursor_reset:
+            record_audit_event(session, scenario_id, "protocol.audit_queue_reinitialized", {
+                "node_id": node_id,
+                "protocol": protocol,
+                "previous_generation": cursor.queue_generation or None,
+                "queue_generation": queue_generation,
+                "previous_cursor": cursor.last_queue_id,
+                "possible_uncollected_events_lost": True,
+            }, actor="protocol-audit-collector", commit=False)
+            # A new generation gives its queue IDs a fresh namespace. Keep its
+            # events, even when their integer IDs are below the previous queue.
+            cursor.last_queue_id = 0
+            cursor.dropped_events_seen = 0
+            cursor.last_timestamp = ""
+            cursor.same_timestamp_hashes_json = "[]"
+        elif queue_cursor is not None and cursor.last_queue_cursor > queue_cursor:
+            record_audit_event(session, scenario_id, "protocol.audit_queue_cursor_regressed", {
+                "node_id": node_id,
+                "protocol": protocol,
+                "queue_generation": queue_generation,
+                "previous_cursor": cursor.last_queue_cursor,
+                "observed_cursor": queue_cursor,
+                "events_may_be_skipped_until_cursor_recovers": True,
+            }, actor="protocol-audit-collector", commit=False)
+        cursor.queue_generation = queue_generation
+        if queue_cursor is not None:
+            cursor.last_queue_cursor = queue_cursor
     last_timestamp = cursor.last_timestamp
     same_timestamp_hashes = set(json.loads(cursor.same_timestamp_hashes_json or "[]"))
     inserted = 0
@@ -305,6 +342,8 @@ def collect_protocol_traces_once(database_engine: Any, manager: Any | None = Non
                                 session, scenario_id, node_id, lines, protocol=protocols[node_id],
                                 dropped_events=int(batch.get("dropped_events", 0)),
                                 queue_events=queue_events,
+                                queue_generation=batch.get("queue_generation"),
+                                queue_cursor=batch.get("cursor"),
                             )
                         cursor = batch.get("cursor")
                         if type(cursor) is int:

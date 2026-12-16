@@ -278,13 +278,10 @@ def main() -> None:
                     "events": [
                         {"event_id": "rewrite-window", "at_seconds": 0,
                          "kind": "modbus_interception", "route_id": "participant-to-modbus",
-                         "action": "set", "rules": [{
+                         "action": "set", "duration_seconds": 10, "rules": [{
                              "rule_id": "smoke-register", "unit_id": 1, "function_code": 3,
                              "address": 0, "replacement_value": 65000,
                          }]},
-                        {"event_id": "restore-window", "at_seconds": 10,
-                         "kind": "modbus_interception", "route_id": "participant-to-modbus",
-                         "action": "clear"},
                     ],
                     "objectives": [{
                         "objective_id": "interception-observed",
@@ -320,13 +317,52 @@ def main() -> None:
                     session.refresh(interception_run)
                     if interception_run.next_event_index != 1:
                         raise AssertionError("scheduled rewrite event was not applied")
+                    interception_started_at = interception_run.started_at
                 altered_via_route = participant_holding_read("DURING")
                 if altered_via_route != 65000:
                     raise AssertionError(f"participant did not read the scheduled rewrite: {altered_via_route}")
+
+                route_node_id = "__anvil_route_participant-to-modbus"
+                route_identity_before = manager.modbus_route_runtime_identity(scenario_id, route_node_id)
+                route_containers = [container for container in manager._scenario_containers(scenario_id)
+                                    if container.labels.get("anvil.node_id") == route_node_id]
+                if len(route_containers) != 1:
+                    raise AssertionError(f"expected one Modbus inspector gateway, found {len(route_containers)}")
+                route_containers[0].restart(timeout=5)
+                time.sleep(1)
+                route_identity_after = manager.modbus_route_runtime_identity(scenario_id, route_node_id)
+                if route_identity_after == route_identity_before:
+                    raise AssertionError("Docker restart did not change the observed gateway identity")
                 with Session(engine) as session:
                     interception_run = session.get(ExerciseRun, interception_id)
                     run_due_exercises(session, manager,
-                                      now=interception_run.started_at + timedelta(seconds=11))
+                                      now=interception_started_at + timedelta(seconds=2))
+                    session.refresh(interception_run)
+                    if interception_run.next_event_index != 1:
+                        raise AssertionError("gateway recovery replayed or skipped a timeline event")
+                    recovered_events = session.exec(select(ScenarioAuditEvent).where(
+                        ScenarioAuditEvent.scenario_id == scenario_id,
+                        ScenarioAuditEvent.event_type == "security.modbus_interception_recovered",
+                    )).all()
+                    if len(recovered_events) != 1:
+                        raise AssertionError(f"expected one gateway recovery audit, found {len(recovered_events)}")
+                    run_due_exercises(session, manager,
+                                      now=interception_started_at + timedelta(seconds=3))
+                    repeated_recoveries = session.exec(select(ScenarioAuditEvent).where(
+                        ScenarioAuditEvent.scenario_id == scenario_id,
+                        ScenarioAuditEvent.event_type == "security.modbus_interception_recovered",
+                    )).all()
+                    if len(repeated_recoveries) != 1:
+                        raise AssertionError("unchanged gateway identity emitted duplicate recovery audits")
+                recovered_via_route = participant_holding_read("AFTER_GATEWAY_RESTART")
+                if recovered_via_route != 65000:
+                    raise AssertionError(
+                        f"scheduled Modbus rewrite was not restored after gateway restart: {recovered_via_route}"
+                    )
+                with Session(engine) as session:
+                    interception_run = session.get(ExerciseRun, interception_id)
+                    run_due_exercises(session, manager,
+                                      now=interception_started_at + timedelta(seconds=11))
                     session.refresh(interception_run)
                     if (interception_run.status != "completed"
                             or interception_run.passed is not True

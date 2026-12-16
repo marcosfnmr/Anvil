@@ -15,16 +15,92 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session
 from starlette.concurrency import run_in_threadpool
 
-from models.scada import ScenarioScadaAlarmPending, ScenarioScadaAlarmState, ScenarioScadaSample
+from models.scada import (ScenarioScadaAlarmPending, ScenarioScadaAlarmState,
+                          ScenarioScadaHistoryStatus, ScenarioScadaSample)
 from models.scenario import ScenarioRecord
 from services.docker_manager import DockerManager
 from services.scada_operations import scada_operation
-from services.audit import record_protocol_read_transition
+from services.audit import record_audit_event, record_protocol_read_transition
 
 
 LOGGER = logging.getLogger("anvil.scada_historian")
 _DEFAULT_INTERVAL_SECONDS = 5.0
 _MAX_ROWS_PER_SCENARIO = 1_000_000
+
+
+def read_scada_history_status(session: Session, scenario_id: str, scada_node_id: str) -> dict[str, int]:
+    status = session.execute(select(ScenarioScadaHistoryStatus).where(
+        ScenarioScadaHistoryStatus.scenario_id == scenario_id,
+        ScenarioScadaHistoryStatus.scada_node_id == scada_node_id,
+    )).scalars().first()
+    if status is None:
+        return {"dropped_samples": 0, "runtime_dropped_samples": 0, "counter_resets": 0}
+    return {
+        "dropped_samples": status.total_dropped_samples,
+        "runtime_dropped_samples": status.runtime_dropped_samples,
+        "counter_resets": status.counter_resets,
+    }
+
+
+def persist_scada_history_status(
+    session: Session,
+    scenario_id: str,
+    scada_node_id: str,
+    runtime_dropped_samples: int,
+) -> dict[str, int]:
+    """Retain SCADA queue losses and audit new loss/reset observations."""
+    if type(runtime_dropped_samples) is not int or runtime_dropped_samples < 0:
+        raise ValueError("SCADA dropped sample count must be a non-negative integer")
+    status = session.execute(select(ScenarioScadaHistoryStatus).where(
+        ScenarioScadaHistoryStatus.scenario_id == scenario_id,
+        ScenarioScadaHistoryStatus.scada_node_id == scada_node_id,
+    )).scalars().first()
+    if status is None:
+        status = ScenarioScadaHistoryStatus(
+            scenario_id=scenario_id,
+            scada_node_id=scada_node_id,
+            runtime_dropped_samples=runtime_dropped_samples,
+            total_dropped_samples=runtime_dropped_samples,
+        )
+        session.add(status)
+        if runtime_dropped_samples:
+            record_audit_event(session, scenario_id, "scada.history_samples_dropped", {
+                "scada_node_id": scada_node_id,
+                "previous_runtime_dropped_samples": 0,
+                "runtime_dropped_samples": runtime_dropped_samples,
+                "newly_dropped_samples": runtime_dropped_samples,
+                "total_dropped_samples": runtime_dropped_samples,
+            }, actor="system", commit=False)
+        session.commit()
+        return read_scada_history_status(session, scenario_id, scada_node_id)
+
+    previous_runtime_count = status.runtime_dropped_samples
+    if runtime_dropped_samples > previous_runtime_count:
+        newly_dropped = runtime_dropped_samples - previous_runtime_count
+        status.total_dropped_samples += newly_dropped
+        status.runtime_dropped_samples = runtime_dropped_samples
+        record_audit_event(session, scenario_id, "scada.history_samples_dropped", {
+            "scada_node_id": scada_node_id,
+            "previous_runtime_dropped_samples": previous_runtime_count,
+            "runtime_dropped_samples": runtime_dropped_samples,
+            "newly_dropped_samples": newly_dropped,
+            "total_dropped_samples": status.total_dropped_samples,
+        }, actor="system", commit=False)
+    elif runtime_dropped_samples < previous_runtime_count:
+        status.runtime_dropped_samples = runtime_dropped_samples
+        status.counter_resets += 1
+        record_audit_event(session, scenario_id, "scada.history_drop_counter_reset", {
+            "scada_node_id": scada_node_id,
+            "previous_runtime_dropped_samples": previous_runtime_count,
+            "runtime_dropped_samples": runtime_dropped_samples,
+            "total_dropped_samples": status.total_dropped_samples,
+            "counter_resets": status.counter_resets,
+        }, actor="system", commit=False)
+    else:
+        return read_scada_history_status(session, scenario_id, scada_node_id)
+    session.add(status)
+    session.commit()
+    return read_scada_history_status(session, scenario_id, scada_node_id)
 
 
 def persist_scada_alarms(
@@ -237,18 +313,43 @@ def persist_scada_samples(
     scenario_id: str,
     scada_node_id: str,
     samples: list[dict[str, Any]],
+    *,
+    retention_days: int = 0,
+    now: datetime | None = None,
+    reject_invalid: bool = False,
 ) -> int:
-    """Insert valid observations once; return the number of new point rows."""
+    """Insert observations once and prune this collector's expired samples."""
+    if type(retention_days) is not int or not 0 <= retention_days <= 3650:
+        raise ValueError("SCADA history retention must be an integer from 0 to 3650 days")
+    if reject_invalid and not isinstance(samples, list):
+        raise ValueError("SCADA history batch must be a list; cursor was not acknowledged")
+    cutoff: str | None = None
+    if retention_days:
+        current = now or datetime.now(timezone.utc)
+        cutoff = (current.astimezone(timezone.utc) - timedelta(days=retention_days)).isoformat()
+
+    def prune_expired() -> None:
+        if cutoff is None:
+            return
+        session.exec(delete(ScenarioScadaSample).where(
+            ScenarioScadaSample.scenario_id == scenario_id,
+            ScenarioScadaSample.scada_node_id == scada_node_id,
+            ScenarioScadaSample.sampled_at < cutoff,
+        ))
     rows: list[dict[str, Any]] = []
+    invalid_items = 0
     for sample in samples:
         if not isinstance(sample, dict):
+            invalid_items += 1
             continue
         sampled_at = _validated_timestamp(sample.get("timestamp"))
         values = sample.get("values")
         if sampled_at is None or not isinstance(values, list):
+            invalid_items += 1
             continue
         for point in values:
             if not isinstance(point, dict):
+                invalid_items += 1
                 continue
             target = point.get("node_id")
             address = point.get("address")
@@ -256,12 +357,15 @@ def persist_scada_samples(
             if (not isinstance(target, str) or not target or len(target) > 128
                     or not isinstance(address, str) or not address or len(address) > 128
                     or (type(value) not in (bool, int, float) and value is not None)):
+                invalid_items += 1
                 continue
             try:
                 value_json = json.dumps(value, allow_nan=False, separators=(",", ":"))
             except (TypeError, ValueError):
+                invalid_items += 1
                 continue
             if len(value_json) > 128:
+                invalid_items += 1
                 continue
             quality = point.get("quality", "unknown")
             if not isinstance(quality, str):
@@ -278,7 +382,15 @@ def persist_scada_samples(
                 "value_json": value_json,
                 "quality": quality[:16],
             })
+    if reject_invalid and invalid_items:
+        session.rollback()
+        raise ValueError(
+            f"SCADA history batch contains {invalid_items} invalid item(s); cursor was not acknowledged"
+        )
     if not rows:
+        if cutoff is not None:
+            prune_expired()
+            session.commit()
         return 0
 
     result = session.exec(
@@ -300,6 +412,7 @@ def persist_scada_samples(
                 ScenarioScadaSample.scenario_id == scenario_id
             ).order_by(ScenarioScadaSample.sampled_at, ScenarioScadaSample.id).limit(excess)
             session.exec(delete(ScenarioScadaSample).where(ScenarioScadaSample.id.in_(oldest_ids)))
+    prune_expired()
     session.commit()
     return inserted
 
@@ -430,17 +543,19 @@ def read_scada_aggregates(
 
 
 def collect_scada_history_once(database_engine: Any, manager: Any | None = None) -> int:
-    """Fetch recent runtime samples for every deployed SCADA and persist them."""
-    targets: list[tuple[str, str, int, dict[str, str]]] = []
+    """Collect active SCADA samples and enforce configured retention for every scenario."""
+    targets: list[tuple[str, str, int, int, dict[str, str], bool]] = []
     with Session(database_engine) as session:
-        scenarios = session.execute(
-            select(ScenarioRecord).where(ScenarioRecord.status.in_(("running", "partial")))
-        ).scalars().all()
+        scenarios = session.execute(select(ScenarioRecord)).scalars().all()
         for scenario in scenarios:
+            is_active = scenario.status in {"running", "partial"}
             runtime_devices = scenario.runtime_devices()
             devices_by_id = {device["node_id"]: device for device in runtime_devices}
             for device in runtime_devices:
                 if device.get("device_type") != "scada":
+                    continue
+                retention_days = max(0, min(3650, int(device.get("config", {}).get("history_retention_days", 0))))
+                if not is_active and retention_days == 0:
                     continue
                 selected = {item.strip() for item in device.get("config", {}).get("target_node_ids", "").split(",") if item.strip()}
                 protocols = {
@@ -452,16 +567,26 @@ def collect_scada_history_once(database_engine: Any, manager: Any | None = None)
                     scenario.id,
                     device["node_id"],
                     max(1, min(10_000, int(device.get("config", {}).get("history_capacity", 600)))),
+                    retention_days,
                     protocols,
+                    is_active,
                 ))
     if not targets:
         return 0
 
-    owns_manager = manager is None
-    docker_manager = manager or DockerManager()
+    active_targets = [target for target in targets if target[5]]
+    owns_manager = manager is None and bool(active_targets)
+    docker_manager = manager if manager is not None else DockerManager() if active_targets else None
     inserted = 0
     try:
-        for scenario_id, node_id, capacity, protocols in targets:
+        for scenario_id, node_id, capacity, retention_days, protocols, is_active in targets:
+            if not is_active:
+                with Session(database_engine) as session:
+                    persist_scada_samples(
+                        session, scenario_id, node_id, [], retention_days=retention_days,
+                    )
+                continue
+            assert docker_manager is not None
             buffer_cursor: int | None = None
             try:
                 try:
@@ -490,31 +615,50 @@ def collect_scada_history_once(database_engine: Any, manager: Any | None = None)
                     LOGGER.exception("Could not persist SCADA read failure for %s/%s", scenario_id, node_id)
                 continue
 
+            dropped_samples = history.get("dropped_samples")
+            if type(dropped_samples) is int and dropped_samples >= 0:
+                with Session(database_engine) as session:
+                    persist_scada_history_status(session, scenario_id, node_id, dropped_samples)
             samples = history.get("samples", [])
-            with Session(database_engine) as session:
-                inserted += persist_scada_samples(session, scenario_id, node_id, samples)
-                latest_by_point: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
-                for sample in samples:
-                    if not isinstance(sample, dict):
-                        continue
-                    timestamp = str(sample.get("timestamp") or "")
-                    for value in sample.get("values", []):
-                        if not isinstance(value, dict) or value.get("node_id") not in protocols:
-                            continue
-                        key = (value["node_id"], str(value.get("address", "")))
-                        if key not in latest_by_point or timestamp >= latest_by_point[key][0]:
-                            latest_by_point[key] = (timestamp, value)
-                latest_by_target: dict[str, list[dict[str, Any]]] = {}
-                for (target_id, _address), (_timestamp, value) in latest_by_point.items():
-                    latest_by_target.setdefault(target_id, []).append(value)
-                for target_id, protocol in protocols.items():
-                    values = latest_by_target.get(target_id, [])
-                    quality = "good"
-                    if not values or any(str(value.get("quality", "unknown")).lower() != "good" for value in values):
-                        quality = "degraded"
-                    record_protocol_read_transition(
-                        session, scenario_id, node_id, target_id, protocol, quality, len(values)
+            try:
+                with Session(database_engine) as session:
+                    inserted += persist_scada_samples(
+                        session, scenario_id, node_id, samples, retention_days=retention_days,
+                        reject_invalid=True,
                     )
+                    latest_by_point: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+                    for sample in samples:
+                        timestamp = str(sample.get("timestamp") or "")
+                        for value in sample.get("values", []):
+                            if value.get("node_id") not in protocols:
+                                continue
+                            key = (value["node_id"], str(value.get("address", "")))
+                            if key not in latest_by_point or timestamp >= latest_by_point[key][0]:
+                                latest_by_point[key] = (timestamp, value)
+                    latest_by_target: dict[str, list[dict[str, Any]]] = {}
+                    for (target_id, _address), (_timestamp, value) in latest_by_point.items():
+                        latest_by_target.setdefault(target_id, []).append(value)
+                    for target_id, protocol in protocols.items():
+                        values = latest_by_target.get(target_id, [])
+                        quality = "good"
+                        if not values or any(str(value.get("quality", "unknown")).lower() != "good" for value in values):
+                            quality = "degraded"
+                        record_protocol_read_transition(
+                            session, scenario_id, node_id, target_id, protocol, quality, len(values)
+                        )
+            except ValueError as error:
+                LOGGER.warning("SCADA history batch rejected for %s/%s; cursor %s remains pending: %s",
+                               scenario_id, node_id, buffer_cursor, error)
+                try:
+                    with Session(database_engine) as session:
+                        for target_id, protocol in protocols.items():
+                            record_protocol_read_transition(
+                                session, scenario_id, node_id, target_id, protocol, "failed", 0
+                            )
+                except Exception:
+                    LOGGER.exception("Could not persist SCADA history rejection for %s/%s",
+                                     scenario_id, node_id)
+                continue
             if buffer_cursor is not None:
                 try:
                     scada_operation(docker_manager, scenario_id, node_id, "history/acknowledge", {"cursor": buffer_cursor})

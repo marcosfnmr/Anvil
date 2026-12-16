@@ -12,7 +12,7 @@ from models.audit import ScenarioFieldAuditState
 from services.audit import record_audit_event
 
 
-_DISCRETE_OBJECTS = {"valve", "motor", "pump", "digital_input", "alarm"}
+_DISCRETE_OBJECTS = {"valve", "motor", "pump", "heater", "digital_input", "alarm"}
 
 
 def _semantic_state(item: dict[str, Any], object_type: str) -> dict[str, Any] | None:

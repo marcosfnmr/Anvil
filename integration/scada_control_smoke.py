@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import json
+import subprocess
 import uuid
 from ipaddress import ip_network
 
@@ -64,7 +66,10 @@ def main() -> None:
                      "config": {"components": [
                          {"type": "valve", "name": "Inlet valve"},
                          {"type": "io_channel", "channel_id": "valve-setpoint", "name": "Valve opening setpoint", "direction": "output", "data_type": "REAL", "unit": "%", "min_value": 0, "max_value": 100},
-                     ]}},
+                         {"type": "io_channel", "channel_id": "darcy-pressure", "name": "Darcy outlet pressure", "direction": "input", "data_type": "REAL", "unit": "kPa", "byte_offset": 20},
+                         {"type": "io_channel", "channel_id": "darcy-pump-command", "name": "Darcy pump command", "direction": "output", "data_type": "BOOL", "byte_offset": 24, "bit_offset": 0},
+                         {"type": "io_channel", "channel_id": "darcy-pump-feedback", "name": "Darcy pump feedback", "direction": "input", "data_type": "BOOL", "byte_offset": 25, "bit_offset": 0},
+                     ], "control_rules": [{"name": "Low Darcy pressure starts pump", "input_component": "Darcy outlet pressure", "output_component": "Darcy pump command", "mode": "below", "setpoint": 0.1, "hysteresis": 0.1}]}},
                     {"node_id": "hmi", "device_type": "hmi", "name": "HMI",
                      "ip": str(subnet.network_address + 14),
                      "config": {"role": "hmi", "summary": "Operator panel", "target_node_ids": "plc,modbus"}},
@@ -90,15 +95,35 @@ def main() -> None:
                      "initial_opening_pct": 0, "response_seconds": 0, "flow_rate_lpm": 40},
                     {"object_id": "tank-field", "type": "tank", "name": "Receiver tank",
                      "capacity_liters": 100, "initial_level_liters": 0, "outlet_flow_lpm": 0},
+                    {"object_id": "darcy-pump", "type": "pump", "name": "Darcy loop pump",
+                     "initial_state": False, "response_seconds": 0, "flow_min": 0,
+                     "flow_max": 100, "max_head_kpa": 100},
+                    {"object_id": "darcy-pipe", "type": "pipe", "name": "Darcy pressure pipe",
+                     "max_flow_lpm": 100, "loss_model": "darcy_weisbach",
+                     "diameter_mm": 30, "length_m": 50, "roughness_mm": 0.045,
+                     "minor_loss_coefficient": 20},
+                    {"object_id": "darcy-tank", "type": "tank", "name": "Darcy receiver",
+                     "capacity_liters": 100000, "initial_level_liters": 0,
+                     "outlet_flow_lpm": 0},
+                    {"object_id": "darcy-pressure", "type": "analog_sensor",
+                     "name": "Darcy outlet pressure sensor", "unit": "kPa",
+                     "min_value": 0, "max_value": 150,
+                     "simulation": {"mode": "process"}},
                 ],
                 "signal_connections": [
                     {"connection_id": "pump-command", "source": {"kind": "device", "node_id": "plc", "address": "DB1.DBX0.0"}, "target": {"kind": "field", "object_id": "pump-field", "port": "command"}},
                     {"connection_id": "valve-setpoint", "source": {"kind": "device", "node_id": "plc", "channel_id": "valve-setpoint", "address": "DB1.DBD2"}, "target": {"kind": "field", "object_id": "valve-field", "port": "command"}},
                     {"connection_id": "modbus-valve-setpoint", "source": {"kind": "device", "node_id": "modbus", "address": "holding_register:0"}, "target": {"kind": "field", "object_id": "modbus-valve-field", "port": "command"}, "conversion": {"input_min": 0, "input_max": 1000, "output_min": 0, "output_max": 100}},
+                    {"connection_id": "darcy-pressure-feedback", "source": {"kind": "field", "object_id": "darcy-pressure", "port": "value"}, "target": {"kind": "device", "node_id": "plc", "channel_id": "darcy-pressure", "address": "DB1.DBD20"}},
+                    {"connection_id": "darcy-pump-command", "source": {"kind": "device", "node_id": "plc", "channel_id": "darcy-pump-command", "address": "DB1.DBX24.0"}, "target": {"kind": "field", "object_id": "darcy-pump", "port": "command"}},
+                    {"connection_id": "darcy-pump-feedback", "source": {"kind": "field", "object_id": "darcy-pump", "port": "state"}, "target": {"kind": "device", "node_id": "plc", "channel_id": "darcy-pump-feedback", "address": "DB1.DBX25.0"}},
                 ],
                 "process_connections": [
                     {"connection_id": "pump-to-valve", "source": {"object_id": "pump-field", "port": "flow"}, "target": {"object_id": "valve-field", "port": "process_in"}},
                     {"connection_id": "valve-to-tank", "source": {"object_id": "valve-field", "port": "process_out"}, "target": {"object_id": "tank-field", "port": "inlet"}},
+                    {"connection_id": "darcy-pump-pipe", "source": {"object_id": "darcy-pump", "port": "flow"}, "target": {"object_id": "darcy-pipe", "port": "process_in"}},
+                    {"connection_id": "darcy-pipe-tank", "source": {"object_id": "darcy-pipe", "port": "process_out"}, "target": {"object_id": "darcy-tank", "port": "inlet"}},
+                    {"connection_id": "darcy-pressure-tap", "source": {"object_id": "darcy-pipe", "port": "pressure"}, "target": {"object_id": "darcy-pressure", "port": "measurement"}},
                 ],
             })
             if created.status_code != 201:
@@ -114,6 +139,57 @@ def main() -> None:
             if (not expected_nodes.issubset(runtime_node_ids)
                     or any(not metric_fields.issubset(item) for item in runtime_containers)):
                 raise AssertionError(f"Docker runtime resource metrics were not exposed for every node: {runtime_containers}")
+
+            # Sample the REAL pressure and BOOL actuator feedback in a single
+            # native S7 read while the physical signal traverses the HTTP field
+            # bridge and the PLC scan applies its hysteresis rule.
+            probe = r'''import json,struct,time
+from snap7.client import Client
+s=Client();s.connect(sys.argv[1],0,1,tcp_port=102)
+low=high=running=stopped=False; pressures=[]
+try:
+ deadline=time.monotonic()+15
+ while time.monotonic()<deadline:
+  raw=s.db_read(1,20,6)
+  pressure=struct.unpack(">f",raw[:4])[0]
+  pump_feedback=bool(raw[5]&1)
+  pressures.append(pressure)
+  low |= pressure < 0.1
+  high |= pressure > 0.2
+  running |= pump_feedback
+  stopped |= not pump_feedback
+  if low and high and running and stopped: break
+  time.sleep(0.05)
+ else: raise AssertionError((low,high,running,stopped,pressures[-10:]))
+ print(json.dumps({"low_pressure_seen":low,"high_pressure_seen":high,"pump_running_seen":running,"pump_stopped_seen":stopped,"sample_count":len(pressures),"pressure_min_kpa":min(pressures),"pressure_max_kpa":max(pressures)}))
+finally:
+ if s.get_connected():s.disconnect()
+'''
+            subnet_id = f"anvil-{scenario_id[:12]}"
+            probe_result = subprocess.run(
+                ["docker", "run", "--rm", "--network", subnet_id,
+                 "--entrypoint", "python", os.environ["ANVIL_PLC_IMAGE"],
+                 "-c", "import sys\n" + probe, str(subnet.network_address + 11)],
+                check=True, capture_output=True, text=True, timeout=25,
+            )
+            probe_result_json = json.loads(probe_result.stdout.strip().splitlines()[-1])
+            field_response = api.get(f"/api/scenarios/{scenario_id}/field/values")
+            if field_response.status_code != 200:
+                raise AssertionError(f"Darcy field state read failed: {field_response.status_code} {field_response.text}")
+            darcy_quality = next(
+                item["quality"] for item in field_response.json()["connections"]
+                if item["connection_id"] == "darcy-pressure-feedback"
+            )
+            observed = ("low_pressure_seen", "high_pressure_seen",
+                        "pump_running_seen", "pump_stopped_seen")
+            if darcy_quality != "good" or not all(probe_result_json.get(key) is True for key in observed):
+                raise AssertionError(f"Darcy closed loop did not converge: {probe_result_json}, quality={darcy_quality}")
+            print(
+                "Darcy S7 closed loop: "
+                f"pressure {probe_result_json['pressure_min_kpa']:.3f}–"
+                f"{probe_result_json['pressure_max_kpa']:.3f} kPa, pump feedback "
+                f"on/off observed, field binding quality={darcy_quality}"
+            )
 
             base = f"/api/scenarios/{scenario_id}/scada/scada"
             for point in (
@@ -180,13 +256,35 @@ def main() -> None:
                 raise AssertionError(f"REAL setpoint did not reach the proportional valve/process: {states}")
             print("PASS: HMI/SCADA APIs wrote real S7 BOOL/REAL and Modbus outputs, read them back and audited writes; S7 REAL drove a proportional valve and measurable flow, Modbus UINT16 scaled to a second proportional valve; SCADA rejected unselected/read-only points")
     finally:
+        cleanup_error = None
         if scenario_id:
             try:
-                manager.stop(scenario_id)
-            except Exception:
-                pass
+                with TestClient(app) as cleanup_api:
+                    stopped = cleanup_api.post(f"/api/scenarios/{scenario_id}/stop")
+                    if stopped.status_code != 200:
+                        raise RuntimeError(
+                            f"Could not stop temporary scenario {scenario_id}: "
+                            f"HTTP {stopped.status_code} {stopped.text}"
+                        )
+                    deleted = cleanup_api.delete(f"/api/scenarios/{scenario_id}")
+                    if deleted.status_code != 204:
+                        raise RuntimeError(
+                            f"Could not delete temporary scenario {scenario_id}: "
+                            f"HTTP {deleted.status_code} {deleted.text}"
+                        )
+            except Exception as error:
+                cleanup_error = error
+                try:
+                    manager.stop(scenario_id)
+                except Exception:
+                    pass
         engine.dispose()
         client.close()
+        if cleanup_error is not None:
+            raise RuntimeError(
+                f"Cleanup failed for temporary scenario {scenario_id}; "
+                "the scenario may need manual inspection"
+            ) from cleanup_error
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import socket
@@ -25,11 +26,12 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from sqlmodel import Session, select
 
 from dependencies import DockerDependency, OptionalDockerDependency, get_docker_manager
 from devices import DEVICE_REGISTRY, list_device_catalog
+from devices.protocols import list_protocol_catalog
 from models.db import get_session
 from models.scenario import (
     ScenarioCreate,
@@ -63,10 +65,11 @@ from services.field_operations import field_operation
 from services.compose_export import build_compose_bundle
 from services.scenario_schema import CURRENT_SCENARIO_SCHEMA_VERSION, migrate_scenario_payload
 from services.evidence_export import EvidenceBundleTooLarge, build_evidence_bundle
+from services.host_resource_budget import HostResourceBudgetError, reserve_scenario_resources
 from services.exercise_runtime import pause_active_exercises, resume_paused_exercises
-from services.topology_diagnostics import diagnose_scenario
+from services.topology_diagnostics import diagnose_scenario, format_validation_errors
 from services.runtime_status import include_missing_runtime_nodes
-from services.device_profiles import build_device_profile
+from services.device_profiles import build_device_profile, serialize_device_profile_mapping_csv
 from services.terminal_leases import (
     TERMINAL_RENEW_SECONDS,
     acquire_terminal_lease,
@@ -90,10 +93,18 @@ from services.node_operation_journal import (
 router = APIRouter(prefix="/api/scenarios", tags=["scenarios"])
 SessionDependency = Annotated[Session, Depends(get_session)]
 _terminal_worker_id = make_worker_id()
+_terminal_cleanup_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="anvil-terminal-cleanup")
+
+
+async def _close_terminal_exec(manager: Any, exec_id: str) -> None:
+    """Keep terminal cleanup runnable if blocking terminal I/O fills asyncio's default pool."""
+    await asyncio.get_running_loop().run_in_executor(
+        _terminal_cleanup_executor, manager.close_participant_terminal, exec_id,
+    )
 
 
 class NodeLifecycleRequest(BaseModel):
-    action: Literal["start", "stop", "restart", "pause", "resume", "recreate"]
+    action: Literal["start", "stop", "restart", "pause", "resume", "recreate", "destroy"]
 
 
 class PacketCaptureStart(BaseModel):
@@ -179,9 +190,25 @@ class DeviceCatalogEntry(BaseModel):
     capabilities: list[str]
 
 
+class ProtocolCatalogEntry(BaseModel):
+    id: str
+    label: str
+    transport: str
+    roles: list[Literal["client", "server"]]
+    status: Literal["implemented", "planned"]
+    available: bool
+    evidence: list[str]
+
+
 @router.get("/catalog", response_model=list[DeviceCatalogEntry])
 def device_catalog() -> list[dict[str, Any]]:
     return list_device_catalog()
+
+
+@router.get("/protocols", response_model=list[ProtocolCatalogEntry])
+def protocol_catalog() -> list[dict[str, object]]:
+    """List implemented protocol profiles and explicitly planned protocols."""
+    return list_protocol_catalog()
 
 
 def _not_found(error: ScenarioNotFoundError) -> HTTPException:
@@ -239,6 +266,7 @@ def export_scenario(scenario_id: UUID, session: SessionDependency) -> ScenarioEx
             "process_connections": [item.model_dump(mode="json") for item in scenario.process_connections],
             "network_routes": [item.model_dump(mode="json") for item in scenario.network_routes],
             "network_connections": [item.model_dump(mode="json") for item in scenario.network_connections],
+            "field_runtime": scenario.field_runtime.model_dump(mode="json"),
         })
         return ScenarioExport(schema_version=CURRENT_SCENARIO_SCHEMA_VERSION, scenario=scenario_export)
     except ScenarioNotFoundError as error:
@@ -294,6 +322,34 @@ def export_device_profile(scenario_id: UUID, node_id: str, session: SessionDepen
         return build_device_profile(device)
     except (ValueError, KeyError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.get("/{scenario_id}/devices/{node_id}/profile.csv")
+def export_device_profile_mapping_csv(
+    scenario_id: UUID, node_id: str, session: SessionDependency
+) -> Response:
+    """Download the resolved device address map as spreadsheet-friendly CSV."""
+    try:
+        scenario = ScenarioService(session).get(str(scenario_id))
+    except ScenarioNotFoundError as error:
+        raise _not_found(error) from error
+    device = next((item for item in scenario.devices if item.node_id == node_id), None)
+    if device is None:
+        raise HTTPException(status_code=404, detail=f"Device '{node_id}' was not found")
+    try:
+        profile = build_device_profile(device)
+        content = serialize_device_profile_mapping_csv(profile)
+    except (ValueError, KeyError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    safe_node_id = "".join(
+        character if character.isascii() and (character.isalnum() or character in "._-") else "_"
+        for character in node_id
+    )[:80] or "device"
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="anvil-device-{safe_node_id}-map.csv"'},
+    )
 
 
 @router.post("/{scenario_id}/devices/import", response_model=ScenarioRead)
@@ -473,7 +529,22 @@ def scenario_diagnostics(scenario_id: UUID, session: SessionDependency,
                          manager: OptionalDockerDependency) -> dict:
     try:
         record = ScenarioService(session).get_record(str(scenario_id))
-        scenario = record.to_read_model()
+        try:
+            scenario = record.to_read_model()
+        except ValidationError as error:
+            errors = format_validation_errors(error)
+            return {
+                "scenario_id": str(scenario_id), "valid": False, "errors": errors,
+                "warnings": [], "runtime": None,
+                "summary": {"error_count": len(errors), "warning_count": 0},
+            }
+        except (TypeError, ValueError) as error:
+            errors = [{"code": "invalid_topology", "path": "", "message": str(error)}]
+            return {
+                "scenario_id": str(scenario_id), "valid": False, "errors": errors,
+                "warnings": [], "runtime": None,
+                "summary": {"error_count": 1, "warning_count": 0},
+            }
         service = ScenarioService(session)
         runtime_status = None
         runtime_routes: list[dict[str, Any]] = []
@@ -721,24 +792,39 @@ def export_scenario_evidence_bundle(
     """Download scenario audit and SCADA history, optionally consuming one PCAP capture."""
     scenario_key = str(scenario_id)
     archive_file = None
+    capture_cleanup_pending = False
     try:
         scenario = ScenarioService(session).get_record(scenario_key)
         capture_key = str(capture_id) if capture_id else None
         logs = manager.logs(scenario_key, tail=1000)
-        pcap = manager.export_packet_capture(scenario_key, capture_key) if capture_key else None
+        pcap = manager.export_packet_capture(scenario_key, capture_key, consume=False) if capture_key else None
+        deployment_bundle = build_compose_bundle(
+            scenario_key, scenario.to_read_model(), scenario.runtime_devices(),
+        )
         if capture_key and pcap is not None:
             record_audit_event(session, scenario_key, "network.packet_capture_exported", {
                 "capture_id": capture_key, "bytes": len(pcap), "format": "pcap",
                 "included_in": "evidence-bundle",
-            }, actor="api-client")
+            }, actor="api-client", commit=False)
         archive_file = build_evidence_bundle(
-            session, scenario, logs=logs, capture_id=capture_key, pcap=pcap,
+            session, scenario, logs=logs, deployment_bundle=deployment_bundle,
+            capture_id=capture_key, pcap=pcap,
         )
         archive_file.seek(0)
         with zipfile.ZipFile(archive_file, "r") as archive:
             manifest_sha256 = hashlib.sha256(archive.read("manifest.json")).hexdigest()
         archive_file.seek(0)
         filename = f"anvil-evidence-{scenario_key}.zip"
+        session.commit()
+        if capture_key and pcap is not None:
+            try:
+                manager.consume_packet_capture(scenario_key, capture_key)
+            except DockerManagerError as error:
+                capture_cleanup_pending = True
+                record_audit_event(session, scenario_key, "network.packet_capture_cleanup_failed", {
+                    "capture_id": capture_key, "error": str(error)[:240],
+                    "included_in": "evidence-bundle",
+                }, actor="api-client")
 
         def chunks():
             try:
@@ -747,23 +833,34 @@ def export_scenario_evidence_bundle(
             finally:
                 archive_file.close()
 
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"',
+                   "X-Anvil-Manifest-SHA256": manifest_sha256}
+        if capture_cleanup_pending:
+            headers["X-Anvil-Capture-Cleanup"] = "pending"
         return StreamingResponse(
             chunks(), media_type="application/zip",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"',
-                     "X-Anvil-Manifest-SHA256": manifest_sha256},
+            headers=headers,
         )
     except ScenarioNotFoundError as error:
+        session.rollback()
         if archive_file is not None:
             archive_file.close()
         raise _not_found(error) from error
     except DockerManagerError as error:
+        session.rollback()
         if archive_file is not None:
             archive_file.close()
         raise _conflict(error) from error
     except EvidenceBundleTooLarge as error:
+        session.rollback()
         if archive_file is not None:
             archive_file.close()
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(error)) from error
+    except Exception:
+        session.rollback()
+        if archive_file is not None:
+            archive_file.close()
+        raise
 
 
 @router.post("/{scenario_id}/deploy", response_model=ScenarioStatusRead)
@@ -795,6 +892,14 @@ def deploy_scenario(
             try:
                 scenario = record.to_read_model()
                 preflight = diagnose_scenario(scenario)
+            except ValidationError as error:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "message": "El escenario guardado no supera la validación previa al despliegue.",
+                        "errors": format_validation_errors(error),
+                    },
+                ) from error
             except (ValueError, TypeError) as error:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -812,19 +917,27 @@ def deploy_scenario(
                     },
                 )
             runtime_devices = record.runtime_devices()
+            deadline_factory = getattr(manager, "deployment_deadline", None)
+            deployment_deadline = deadline_factory() if callable(deadline_factory) else None
             try:
                 pin_runtime_images = getattr(manager, "pin_runtime_images", None)
                 if callable(pin_runtime_images):
-                    pin_runtime_images(runtime_devices)
+                    if deployment_deadline is None:
+                        pin_runtime_images(runtime_devices)
+                    else:
+                        pin_runtime_images(runtime_devices, deadline=deployment_deadline)
             except DockerManagerError as error:
                 raise _conflict(error) from error
-            record.runtime_devices_json = json.dumps(runtime_devices)
-            session.add(record)
-            session.commit()
-            service.set_status(scenario_key, "deploying")
             try:
+                reserve_scenario_resources(session, scenario_key, runtime_devices)
+            except HostResourceBudgetError as error:
+                raise _conflict(error) from error
+            try:
+                deploy_options = ({"deadline": deployment_deadline}
+                                  if deployment_deadline is not None else {})
                 result = manager.deploy(
-                    scenario_key, record.to_read_model().network.subnet, runtime_devices
+                    scenario_key, record.to_read_model().network.subnet,
+                    runtime_devices, **deploy_options,
                 )
             except DockerManagerError as error:
                 if not heartbeat.lost.is_set() and "rollback incomplete" not in str(error).casefold():
@@ -1031,6 +1144,13 @@ def node_lifecycle(
                 )
                 if runtime_device is None:
                     raise HTTPException(status_code=404, detail=f"Device '{node_id}' was not found")
+                if payload.action == "destroy":
+                    adapter = DEVICE_REGISTRY.get(runtime_device.get("device_type"))
+                    if adapter is not None and getattr(adapter, "network_resource", False):
+                        raise HTTPException(
+                            status_code=422,
+                            detail="Network resource nodes cannot be destroyed independently",
+                        )
                 precondition = (
                     manager.node_operation_checkpoint(scenario_key, node_id)
                     if payload.action == "restart" and hasattr(manager, "node_operation_checkpoint")
@@ -1043,13 +1163,19 @@ def node_lifecycle(
                 if already_completed:
                     result = json.loads(journal_entry.result_json or "{}")
                 else:
-                    flush_protocol_logs = payload.action in {"start", "stop", "restart", "recreate"}
+                    flush_protocol_logs = payload.action in {"start", "stop", "restart", "recreate", "destroy"}
                     if flush_protocol_logs:
                         flush_protocol_traces_best_effort(
                             database_engine, manager=manager, scenario_id=scenario_key, target_node_id=node_id,
                         )
                     if payload.action == "recreate":
                         result = manager.recreate_node(scenario_key, runtime_device)
+                    elif payload.action == "destroy":
+                        if not hasattr(manager, "destroy_node"):
+                            raise DockerManagerError("This Docker manager does not support per-node destruction")
+                        result = manager.destroy_node(scenario_key, runtime_device)
+                    elif payload.action == "start" and hasattr(manager, "recover_node_operation"):
+                        result = manager.recover_node_operation(scenario_key, runtime_device, payload.action)
                     else:
                         result = manager.node_lifecycle(scenario_key, node_id, payload.action)
                     if flush_protocol_logs:
@@ -1059,6 +1185,11 @@ def node_lifecycle(
             except DockerManagerError as error:
                 if journal_entry is not None:
                     mark_node_operation_retryable(database_engine, journal_entry.id, str(error))
+                record_audit_event(session, scenario_key, "scenario.node_lifecycle_failed", {
+                    "node_id": node_id, "action": payload.action,
+                    "operation_id": journal_entry.id if journal_entry else None,
+                    "failure_kind": "docker_manager_error",
+                }, actor="api-client")
                 raise _conflict(error) from error
             if heartbeat.lost.is_set():
                 if journal_entry is not None:
@@ -1145,19 +1276,34 @@ def export_packet_capture(
     scenario_key = str(scenario_id)
     try:
         ScenarioService(session).get_record(scenario_key)
-        pcap = manager.export_packet_capture(scenario_key, str(capture_id))
+        capture_key = str(capture_id)
+        pcap = manager.export_packet_capture(scenario_key, capture_key, consume=False)
         record_audit_event(session, scenario_key, "network.packet_capture_exported", {
-            "capture_id": str(capture_id), "bytes": len(pcap), "format": "pcap",
-        }, actor="api-client")
+            "capture_id": capture_key, "bytes": len(pcap), "format": "pcap",
+        }, actor="api-client", commit=False)
+        session.commit()
+        headers = {"Content-Disposition": f'attachment; filename="anvil-capture-{capture_id}.pcap"'}
+        try:
+            manager.consume_packet_capture(scenario_key, capture_key)
+        except DockerManagerError as error:
+            record_audit_event(session, scenario_key, "network.packet_capture_cleanup_failed", {
+                "capture_id": capture_key, "error": str(error)[:240], "included_in": "pcap-download",
+            }, actor="api-client")
+            headers["X-Anvil-Capture-Cleanup"] = "pending"
         return Response(
             content=pcap,
             media_type="application/vnd.tcpdump.pcap",
-            headers={"Content-Disposition": f'attachment; filename="anvil-capture-{capture_id}.pcap"'},
+            headers=headers,
         )
     except ScenarioNotFoundError as error:
+        session.rollback()
         raise _not_found(error) from error
     except DockerManagerError as error:
+        session.rollback()
         raise _conflict(error) from error
+    except Exception:
+        session.rollback()
+        raise
 
 
 @router.get("/{scenario_id}/status", response_model=ScenarioStatusRead)
@@ -1292,6 +1438,8 @@ async def station_terminal(
     exec_id: str | None = None
     terminal_stream: Any | None = None
     accepted = False
+    event_family = "engineering" if engineering else "participant"
+    current_user_id = getattr(getattr(websocket.state, "current_user", None), "id", None)
     input_frames = 0
     input_bytes = 0
     input_line_breaks = 0
@@ -1306,9 +1454,8 @@ async def station_terminal(
             terminal_socket.setblocking(False)
         await websocket.accept()
         accepted = True
-        event_family = "engineering" if engineering else "participant"
         record_audit_event(session, scenario_key, f"{event_family}.terminal_opened", {
-            "node_id": node_id, "role": role, "user_id": getattr(getattr(websocket.state, "current_user", None), "id", None),
+            "node_id": node_id, "role": role, "user_id": current_user_id,
         }, actor="api-client")
         await websocket.send_text("Terminal conectado como UID 65534. Esta sesión no guarda los comandos.\r\n")
 
@@ -1419,6 +1566,13 @@ async def station_terminal(
             await websocket.send_text(f"No se pudo abrir el terminal: {error}")
             await websocket.close(code=1011)
         else:
+            try:
+                record_audit_event(session, scenario_key, f"{event_family}.terminal_open_failed", {
+                    "node_id": node_id, "role": role, "user_id": current_user_id,
+                    "failure_kind": "docker_manager_error",
+                }, actor="api-client")
+            except Exception:
+                pass
             await websocket.close(code=1011)
     except (OSError, RuntimeError):
         if accepted:
@@ -1433,7 +1587,7 @@ async def station_terminal(
                 terminal_stream.close()
             if exec_id is not None:
                 try:
-                    await asyncio.to_thread(manager.close_participant_terminal, exec_id)
+                    await _close_terminal_exec(manager, exec_id)
                 except Exception:
                     pass
             if accepted:

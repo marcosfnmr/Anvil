@@ -6,7 +6,7 @@ import math
 from typing import Annotated, ClassVar, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt, field_serializer, field_validator, model_validator
 
 
 class SimulationInput(BaseModel):
@@ -25,7 +25,15 @@ class SimulationInput(BaseModel):
 class BooleanPointInput(BaseModel):
     name: str = Field(min_length=1)
     db: int = Field(default=1, ge=1)
+    byte_offset: StrictInt | None = Field(default=None, ge=0)
+    bit_offset: StrictInt | None = Field(default=None, ge=0, le=7)
     initial_state: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_explicit_address(self) -> "BooleanPointInput":
+        if self.bit_offset is not None and self.byte_offset is None:
+            raise ValueError("bit_offset requires an explicit byte_offset")
+        return self
 
 
 class ValveInput(BooleanPointInput):
@@ -48,6 +56,7 @@ class PumpInput(BaseModel):
     type: Literal["pump"]
     name: str = Field(min_length=1)
     db: int = Field(default=1, ge=1)
+    byte_offset: StrictInt | None = Field(default=None, ge=0)
     initial_state: StrictBool = False
     flow_min: float = Field(default=0.0, ge=0, le=3.4e38, allow_inf_nan=False)
     flow_max: float = Field(default=100.0, ge=0, le=3.4e38, allow_inf_nan=False)
@@ -57,6 +66,8 @@ class PumpInput(BaseModel):
     def valid_flow_range(self) -> "PumpInput":
         if self.flow_max <= self.flow_min:
             raise ValueError("flow_max must be greater than flow_min")
+        if self.byte_offset is not None and self.byte_offset % 2:
+            raise ValueError("pump byte_offset must be even to align its REAL flow value")
         return self
 
 
@@ -64,6 +75,7 @@ class AnalogSensorInput(BaseModel):
     type: Literal["analog_sensor"]
     name: str = Field(min_length=1)
     db: int = Field(default=1, ge=1)
+    byte_offset: StrictInt | None = Field(default=None, ge=0)
     unit: str = ""
     min_value: float = Field(default=0.0, ge=-3.4e38, le=3.4e38, allow_inf_nan=False)
     max_value: float = Field(default=100.0, ge=-3.4e38, le=3.4e38, allow_inf_nan=False)
@@ -73,6 +85,8 @@ class AnalogSensorInput(BaseModel):
     def validate_range(self) -> "AnalogSensorInput":
         if self.max_value <= self.min_value:
             raise ValueError("max_value must be greater than min_value")
+        if self.byte_offset is not None and self.byte_offset % 2:
+            raise ValueError("analog sensor byte_offset must be even to align its REAL value")
         return self
 
 
@@ -80,6 +94,8 @@ class RemoteInput(BaseModel):
     type: Literal["remote_input"]
     name: str = Field(min_length=1)
     db: int = Field(default=1, ge=1)
+    byte_offset: StrictInt | None = Field(default=None, ge=0)
+    bit_offset: StrictInt | None = Field(default=None, ge=0, le=7)
     data_type: Literal["BOOL", "REAL"] = "BOOL"
     source_node_id: str = Field(min_length=1)
     source_address: str = Field(pattern=r"^DB[1-9]\d*\.(DBX\d+\.[0-7]|DBD\d+)$")
@@ -94,6 +110,12 @@ class RemoteInput(BaseModel):
     def valid_stale_interval(self) -> "RemoteInput":
         if self.stale_after_ms < self.period_ms:
             raise ValueError("stale_after_ms must be at least period_ms")
+        if self.data_type == "REAL" and self.bit_offset is not None:
+            raise ValueError("bit_offset is only valid for BOOL remote inputs")
+        if self.bit_offset is not None and self.byte_offset is None:
+            raise ValueError("bit_offset requires an explicit byte_offset")
+        if self.data_type == "REAL" and self.byte_offset is not None and self.byte_offset % 2:
+            raise ValueError("remote REAL byte_offset must be even")
         return self
 
 
@@ -145,16 +167,32 @@ class OnOffControlInput(BaseModel):
 
 
 class OnDelayTimerInput(BaseModel):
-    """PLC TON/TOF block with a BOOL input/output and time preset."""
+    """PLC TON/TOF/TP timer block with a BOOL input/output and time preset."""
     name: str = Field(min_length=1, max_length=80)
     input_component: str = Field(min_length=1, max_length=80)
     output_component: str = Field(min_length=1, max_length=80)
-    mode: Literal["ton", "tof"] = "ton"
+    mode: Literal["ton", "tof", "tp"] = "ton"
     preset_ms: StrictInt = Field(ge=10, le=3_600_000)
 
 
+class BooleanContactInput(BaseModel):
+    component: str = Field(min_length=1, max_length=80)
+    negated: StrictBool = False
+
+
+class BooleanParallelBranchInput(BaseModel):
+    contacts: list[BooleanContactInput] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def require_distinct_contacts(self) -> "BooleanParallelBranchInput":
+        components = [item.component for item in self.contacts]
+        if len(components) != len(set(components)):
+            raise ValueError("a parallel BOOL branch requires distinct contacts")
+        return self
+
+
 class BooleanLogicInput(BaseModel):
-    """Two-contact combinational BOOL rung with an explicit output coil."""
+    """Combinational BOOL rung with two legacy contacts and up to six more."""
     name: str = Field(min_length=1, max_length=80)
     input_a_component: str = Field(min_length=1, max_length=80)
     input_b_component: str = Field(min_length=1, max_length=80)
@@ -162,20 +200,35 @@ class BooleanLogicInput(BaseModel):
     operator: Literal["and", "or", "xor"] = "and"
     input_a_negated: StrictBool = False
     input_b_negated: StrictBool = False
+    extra_inputs: list[BooleanContactInput] = Field(default_factory=list, max_length=6)
+    parallel_branches: list[BooleanParallelBranchInput] = Field(default_factory=list, max_length=7)
 
     @model_validator(mode="after")
     def require_distinct_inputs(self) -> "BooleanLogicInput":
-        if self.input_a_component == self.input_b_component:
-            raise ValueError("boolean logic requires two distinct input components")
+        components = [self.input_a_component, self.input_b_component, *(item.component for item in self.extra_inputs)]
+        if len(components) != len(set(components)):
+            raise ValueError("boolean logic requires distinct input components")
+        if self.parallel_branches and self.operator != "and":
+            raise ValueError("parallel branches require AND contacts in the main rung")
         return self
 
 
+class EdgeTriggerInput(BaseModel):
+    """IEC R_TRIG/F_TRIG one-scan pulse over one BOOL input."""
+    name: str = Field(min_length=1, max_length=80)
+    input_component: str = Field(min_length=1, max_length=80)
+    output_component: str = Field(min_length=1, max_length=80)
+    mode: Literal["r_trig", "f_trig"] = "r_trig"
+
+
 class SetResetLatchInput(BaseModel):
-    """Reset-dominant SR memory block with BOOL set/reset inputs."""
+    """IEC-style SR/RS memory block with configurable simultaneous-input priority."""
     name: str = Field(min_length=1, max_length=80)
     set_component: str = Field(min_length=1, max_length=80)
     reset_component: str = Field(min_length=1, max_length=80)
     output_component: str = Field(min_length=1, max_length=80)
+    # Legacy configurations omitted this field and used reset-dominant behavior.
+    priority: Literal["set", "reset"] = "reset"
 
 
 class UpCounterInput(BaseModel):
@@ -213,8 +266,12 @@ ModbusPointInput = Annotated["ModbusCoilInput | ModbusRegisterInput", Field(disc
 class PlcS7ConfigInput(BaseModel):
     rack: int = Field(default=0, ge=0)
     slot: int = Field(default=1, ge=0)
+    cpu_profile: Literal["s7-315-2-pn-dp", "anvil-s7-simulator"] = "s7-315-2-pn-dp"
     db_size: int = Field(default=32, gt=0)
     scan_cycle_ms: StrictInt = Field(default=100, ge=10, le=5000)
+    scan_jitter_ms: StrictInt = Field(default=0, ge=0, le=10000)
+    scan_jitter_distribution: Literal["deterministic", "uniform", "normal"] = "deterministic"
+    scan_jitter_seed: StrictInt = Field(default=0, ge=0, le=2147483647)
     retain_logic_state: StrictBool = False
     response_delay_ms: StrictInt = Field(default=0, ge=0, le=10000)
     response_jitter_ms: StrictInt = Field(default=0, ge=0, le=10000)
@@ -226,6 +283,7 @@ class PlcS7ConfigInput(BaseModel):
     components: list[ComponentInput] = Field(default_factory=list)
     control_rules: list[OnOffControlInput] = Field(default_factory=list, max_length=32)
     boolean_rules: list[BooleanLogicInput] = Field(default_factory=list, max_length=32)
+    edge_triggers: list[EdgeTriggerInput] = Field(default_factory=list, max_length=32)
     timers: list[OnDelayTimerInput] = Field(default_factory=list, max_length=32)
     latches: list[SetResetLatchInput] = Field(default_factory=list, max_length=32)
     counters: list[UpCounterInput] = Field(default_factory=list, max_length=32)
@@ -242,6 +300,11 @@ class PlcS7ConfigInput(BaseModel):
             raise ValueError("fault_probability must be a finite number from 0 to 1")
         return value
 
+    @field_serializer("components", mode="plain")
+    def serialize_components(self, components: list[BaseModel]) -> list[dict]:
+        """Keep unset optional addresses absent for legacy-compatible payloads."""
+        return [component.model_dump(mode="json", exclude_none=True) for component in components]
+
     component_config_model: ClassVar = ComponentInput
 
     @model_validator(mode="after")
@@ -257,6 +320,9 @@ class PlcS7ConfigInput(BaseModel):
                 if start_bit < old_end and old_start < end_bit:
                     raise ValueError(f"component '{name}' overlaps S7 memory used by '{old_name}'")
             occupied[key].append((start_bit, end_bit, name))
+
+        def advance_cursor(key: tuple[str, int], byte: int, bit: int = 0) -> None:
+            cursors[key] = max(cursors.get(key, (0, 0)), (byte, bit))
 
         for component in self.components:
             key = (component.area if isinstance(component, IoChannelInput) else "DB", component.db if not isinstance(component, IoChannelInput) or component.area == "DB" else 0)
@@ -278,31 +344,37 @@ class PlcS7ConfigInput(BaseModel):
                 reserve(key, start_bit, end_bit, component.name)
                 cursors[key] = (max(cursors.get(key, (0, 0))[0], required_end), 0)
             elif isinstance(component, PumpInput):
-                if bit_offset:
-                    byte_offset += 1
-                    bit_offset = 0
-                if byte_offset % 2:
-                    byte_offset += 1
+                if component.byte_offset is not None:
+                    byte_offset = component.byte_offset
+                else:
+                    if bit_offset:
+                        byte_offset += 1
+                    if byte_offset % 2:
+                        byte_offset += 1
                 required_end = byte_offset + 6
                 reserve(key, byte_offset * 8, byte_offset * 8 + 1, f"{component.name} command")
                 reserve(key, (byte_offset + 2) * 8, (byte_offset + 6) * 8, f"{component.name} flow")
-                cursors[key] = (required_end, 0)
+                advance_cursor(key, required_end)
             elif isinstance(component, AnalogSensorInput) or isinstance(component, RemoteInput) and component.data_type == "REAL":
-                if bit_offset:
-                    byte_offset += 1
-                if byte_offset % 2:
-                    byte_offset += 1
+                if component.byte_offset is not None:
+                    byte_offset = component.byte_offset
+                else:
+                    if bit_offset:
+                        byte_offset += 1
+                    if byte_offset % 2:
+                        byte_offset += 1
                 required_end = byte_offset + 4
                 reserve(key, byte_offset * 8, required_end * 8, component.name)
-                cursors[key] = (required_end, 0)
+                advance_cursor(key, required_end)
             else:
+                if component.byte_offset is not None:
+                    byte_offset = component.byte_offset
+                    bit_offset = component.bit_offset or 0
                 required_end = byte_offset + 1
                 reserve(key, byte_offset * 8 + bit_offset, byte_offset * 8 + bit_offset + 1, component.name)
-                bit_offset += 1
-                if bit_offset == 8:
-                    cursors[key] = (byte_offset + 1, 0)
-                else:
-                    cursors[key] = (byte_offset, bit_offset)
+                next_bit = bit_offset + 1
+                advance_cursor(key, byte_offset + 1 if next_bit == 8 else byte_offset,
+                               0 if next_bit == 8 else next_bit)
             if required_end > self.db_size:
                 raise ValueError(
                     f"component '{component.name}' exceeds configured memory area size ({self.db_size} bytes)"
@@ -317,7 +389,7 @@ class PlcS7ConfigInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_control_rules(self) -> "PlcS7ConfigInput":
-        names = [item.name for item in [*self.control_rules, *self.boolean_rules, *self.timers, *self.latches, *self.counters, *self.sequences]]
+        names = [item.name for item in [*self.control_rules, *self.boolean_rules, *self.edge_triggers, *self.timers, *self.latches, *self.counters, *self.sequences]]
         if len(names) != len(set(names)):
             raise ValueError("PLC logic block names must be unique")
         outputs: set[str] = set()
@@ -352,7 +424,10 @@ class PlcS7ConfigInput(BaseModel):
                 raise ValueError("a BOOL output cannot be driven by more than one control block")
             outputs.add(timer.output_component)
         for rule in self.boolean_rules:
-            for input_name in (rule.input_a_component, rule.input_b_component):
+            input_names = [rule.input_a_component, rule.input_b_component,
+                           *(item.component for item in rule.extra_inputs),
+                           *(contact.component for branch in rule.parallel_branches for contact in branch.contacts)]
+            for input_name in input_names:
                 if bool_inputs.count(input_name) != 1:
                     raise ValueError(f"boolean rule '{rule.name}' must reference two unique BOOL input components")
             if boolean_outputs.count(rule.output_component) != 1:
@@ -360,6 +435,14 @@ class PlcS7ConfigInput(BaseModel):
             if rule.output_component in outputs:
                 raise ValueError("a BOOL output cannot be driven by more than one control block")
             outputs.add(rule.output_component)
+        for trigger in self.edge_triggers:
+            if bool_inputs.count(trigger.input_component) != 1:
+                raise ValueError(f"edge trigger '{trigger.name}' must reference one unique BOOL input component")
+            if boolean_outputs.count(trigger.output_component) != 1:
+                raise ValueError(f"edge trigger '{trigger.name}' must reference one unique BOOL output component")
+            if trigger.output_component in outputs:
+                raise ValueError("a BOOL output cannot be driven by more than one control block")
+            outputs.add(trigger.output_component)
         for latch in self.latches:
             if latch.set_component == latch.reset_component:
                 raise ValueError(f"latch '{latch.name}' requires distinct set and reset inputs")

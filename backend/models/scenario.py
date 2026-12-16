@@ -142,6 +142,18 @@ class NetworkConnection(BaseModel):
     label: str = PydanticField(default="Ethernet", max_length=80)
 
 
+class FieldRuntimeSettings(BaseModel):
+    """Timing and link-quality policy for the physical process runtime."""
+    model_config = ConfigDict(extra="forbid")
+
+    cycle_ms: StrictInt = PydanticField(default=100, ge=10, le=5000)
+    bridge_timeout_ms: StrictInt = PydanticField(default=2000, ge=100, le=60000)
+    synchronization_timeout_ms: StrictInt = PydanticField(default=50, ge=1, le=5000)
+    # Optional for backwards compatibility: absent values retain the historic
+    # inference from the connected field objects.
+    zone_id: str | None = PydanticField(default=None, min_length=1, max_length=32, pattern=r"^[a-zA-Z0-9_.-]+$")
+
+
 class DeviceInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -223,6 +235,7 @@ class ScenarioPayload(BaseModel):
     process_connections: list[ProcessConnection] = PydanticField(default_factory=list)
     network_routes: list[NetworkRoute] = PydanticField(default_factory=list)
     network_connections: list[NetworkConnection] = PydanticField(default_factory=list)
+    field_runtime: FieldRuntimeSettings = PydanticField(default_factory=FieldRuntimeSettings)
     canvas: dict[str, Any] = PydanticField(default_factory=dict)
 
     @model_validator(mode="after")
@@ -231,6 +244,8 @@ class ScenarioPayload(BaseModel):
             raise ValueError("a scenario needs at least one device or field object")
         base_network = ip_network(self.network.subnet)
         zones = {zone.zone_id: ip_network(zone.subnet) for zone in self.network.zones}
+        if self.field_runtime.zone_id is not None and not zones:
+            raise ValueError("field runtime zone_id requires declared Purdue zones")
         if len(zones) != len(self.network.zones):
             raise ValueError("duplicate zone_id")
         for item in self.field_objects:
@@ -335,17 +350,18 @@ class ScenarioPayload(BaseModel):
                 for rule in device.config.alarms:
                     if rule.target_node_id not in known:
                         raise ValueError(f"SCADA alarm references unknown target '{rule.target_node_id}'")
-        published_ports: dict[int, str] = {}
+        published_bindings: dict[tuple[str, int], str] = {}
         for device in self.devices:
             if not device.external_access or device.external_port is None:
                 continue
-            previous = published_ports.get(device.external_port)
+            binding = (device.external_host_ip, device.external_port)
+            previous = published_bindings.get(binding)
             if previous is not None:
                 raise ValueError(
-                    f"external host port {device.external_port} is assigned to both "
+                    f"external host binding {device.external_host_ip}:{device.external_port} is assigned to both "
                     f"'{previous}' and '{device.node_id}'"
                 )
-            published_ports[device.external_port] = device.node_id
+            published_bindings[binding] = device.node_id
         route_ids: set[str] = set()
         route_listeners: set[tuple[str, int]] = set()
         by_id = {device.node_id: device for device in self.devices}
@@ -480,15 +496,17 @@ class ScenarioPayload(BaseModel):
             if zones:
                 by_node = {device.node_id: device for device in self.devices}
                 by_field = {item.object_id: item for item in self.field_objects}
+                if self.field_runtime.zone_id is not None and self.field_runtime.zone_id not in zones:
+                    raise ValueError("field runtime zone_id must reference a declared Purdue zone")
                 connected_field_zones = set()
                 routes_by_device: dict[str, set[bool | None]] = {}
                 for link in self.signal_connections:
                     field_endpoint = link.source if link.source.kind == "field" else link.target
                     device_endpoint = link.target if link.target.kind == "device" else link.source
                     connected_field_zones.add(by_field[field_endpoint.object_id].zone_id)
-                if len(connected_field_zones) > 1:
+                if self.field_runtime.zone_id is None and len(connected_field_zones) > 1:
                     raise ValueError("connected field objects span multiple Purdue zones; one field runtime zone is required")
-                field_runtime_zone = next(iter(connected_field_zones), self.field_objects[0].zone_id if self.field_objects else None)
+                field_runtime_zone = self.field_runtime.zone_id or next(iter(connected_field_zones), self.field_objects[0].zone_id if self.field_objects else None)
                 for link in self.signal_connections:
                     field_endpoint = link.source if link.source.kind == "field" else link.target
                     device_endpoint = link.target if link.target.kind == "device" else link.source
@@ -625,6 +643,7 @@ class ScenarioRecord(SQLModel, table=True):
     process_connections_json: str = Field(default="[]")
     network_routes_json: str = Field(default="[]", nullable=False, sa_column_kwargs={"server_default": "'[]'"})
     network_connections_json: str = Field(default="[]", nullable=False, sa_column_kwargs={"server_default": "'[]'"})
+    field_runtime_json: str = Field(default="{}", nullable=False, sa_column_kwargs={"server_default": "'{}'"})
     status: str = Field(default="stopped", index=True)
     owner_user_id: str | None = Field(default=None, index=True, foreign_key="platform_users.id")
     created_at: datetime = Field(
@@ -645,6 +664,7 @@ class ScenarioRecord(SQLModel, table=True):
                 "process_connections": json.loads(self.process_connections_json or "[]"),
                 "network_routes": json.loads(self.network_routes_json or "[]"),
                 "network_connections": json.loads(self.network_connections_json or "[]"),
+                "field_runtime": json.loads(self.field_runtime_json or "{}"),
                 "status": self.status,
                 "created_at": self.created_at,
                 "owner_user_id": self.owner_user_id,

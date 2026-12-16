@@ -89,10 +89,6 @@ class ModbusConfig(BaseModel):
                 raise ValueError("Modbus RTU unit_id must be from 1 to 247")
             if (self.bytesize, self.parity, self.stopbits) != (8, "N", 1):
                 raise ValueError("virtual Modbus RTU currently supports the 8N1 line format only")
-            if (self.response_delay_ms or self.response_jitter_ms or
-                    self.response_jitter_distribution != "deterministic" or self.response_jitter_seed != 0 or
-                    self.fault_mode != "none" or self.fault_probability != 1.0 or self.fault_seed != 0):
-                raise ValueError("response delay and injected TCP faults are supported only for Modbus TCP")
         used: set[tuple[str, int]] = set()
         for point in self.points:
             key = (point.type, point.address)
