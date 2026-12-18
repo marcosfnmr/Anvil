@@ -1,3 +1,5 @@
+import { renderProjectTree, inspectEquipment } from "./ui/desk.mjs";
+import { equipmentIcon } from "./ui/equipment.mjs";
 import { nextAvailableIp } from "./editor-utils.js?v=field-live-3";
 import { scenarioApi } from "./api.js?v=rf31-device-profile-csv-1";
 import { ScenarioCanvas } from "./canvas.js?v=runtime-metrics-timestamp-20261023";
@@ -267,6 +269,7 @@ function applyRoleControls() {
   const role = scenarioAccessRole();
   const canEdit = ["admin", "instructor", "designer"].includes(role);
   const canOperate = canOperateScenario();
+  document.querySelector(".av-operation-note").hidden = canOperate;
   const canShare = ["admin", "instructor", "designer"].includes(role);
   const canExport = role !== "participant";
   for (const element of [elements.create, elements.save, elements.importButton]) {
@@ -420,11 +423,14 @@ function ipInSubnet(address, subnet) {
 }
 
 function updateDevicePicker() {
+  const devices = canvas.getDevices();
+  const fields = canvas.getFieldObjects();
   const selected = elements.devicePicker.value;
-  elements.devicePicker.innerHTML = '<option value="">Selecciona un dispositivo…</option>' + canvas.getDevices().map((device) =>
+  elements.devicePicker.innerHTML = '<option value="">Selecciona un dispositivo…</option>' + devices.map((device) =>
     `<option value="${escapeHtml(device.node_id)}">${escapeHtml(device.name)} · ${escapeHtml(device.device_type)}</option>`).join("");
-  elements.devicePicker.innerHTML += canvas.getFieldObjects().map(field => `<option value="${escapeHtml(field.object_id)}">${escapeHtml(field.name)} · campo</option>`).join('');
+  elements.devicePicker.innerHTML += fields.map(field => `<option value="${escapeHtml(field.object_id)}">${escapeHtml(field.name)} · campo</option>`).join('');
   elements.devicePicker.value = selected;
+  renderProjectTree(devices, fields, selected);
 }
 
 const inspector = new Inspector(document.getElementById("inspector"), {
@@ -744,6 +750,7 @@ const canvas = new ScenarioCanvas(document.getElementById("drawflow"), {
     else { fieldUI.selected = null; inspector.render(data); }
     document.getElementById('heading-config').textContent = data?.object_id ? 'Configura el elemento de campo' : 'Configura el dispositivo';
     elements.devicePicker.value = data?.node_id || data?.object_id || "";
+    inspectEquipment(data);
     applyRoleControls();
   },
   onChange() { markDirty(); syncHmiConsole(); },
@@ -943,7 +950,7 @@ async function renderPalette() {
         <header><div><h2 id="catalog-heading-${group.id}">${group.title}</h2><p>${group.description}</p></div><span>${group.items.length}</span></header>
         <div class="catalog-items">${group.items.map((definition) => `
           <button type="button" class="palette-node" draggable="true" data-node-type="${escapeHtml(definition.type)}" data-catalog-category="${group.id}">
-            <span class="palette-icon" aria-hidden="true">${escapeHtml(definition.icon || "OT")}</span>
+            <span class="palette-icon" aria-hidden="true">${equipmentIcon(definition.type) || escapeHtml(definition.icon || "OT")}</span>
             <span class="palette-copy"><strong>${escapeHtml(definition.label)}</strong><small>${escapeHtml(definition.description || "Dispositivo del escenario.")}</small></span>
             <span class="palette-add" aria-hidden="true"><b>＋</b><small>Añadir</small></span>
           </button>`).join("")}</div>

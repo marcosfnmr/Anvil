@@ -1,0 +1,43 @@
+.av-bar, .av-toolbar, .av-pane-title, .av-status {
+  display:flex;
+  align-items:center;
+  gap:var(--anvil-space-3);
+  padding-inline:var(--anvil-space-4);
+  font-size:var(--anvil-label);
+}
+.av-bar, .av-status { background:var(--anvil-brand); color:var(--anvil-ink); }
+.av-bar { min-height:var(--anvil-size-lg); }
+.av-status { font-size:var(--anvil-caption); min-height:1.625rem; }
+.av-toolbar, .av-pane-title { min-height:var(--anvil-size-md); border-bottom:var(--anvil-border); }
+.av-toolbar { background:var(--anvil-panel); padding-block:var(--anvil-space-1); flex-wrap:wrap; }
+.av-pane-title { background:var(--anvil-raised); font-weight:var(--anvil-medium); }
+.av-canvas {
+  overflow:auto;
+  background:radial-gradient(var(--anvil-line) 1px, transparent 1px) center / 16px 16px var(--anvil-bg);
+}
+.av-equipment { color:var(--anvil-symbol); width:6rem; height:4rem; }
+.av-node { cursor:pointer; color:var(--anvil-symbol); }
+.av-node > rect { fill:transparent; stroke:transparent; stroke-width:2; }
+.av-node:hover > rect { stroke:var(--anvil-control); }
+.av-node[aria-pressed=true] > rect { fill:var(--anvil-selection); stroke:var(--anvil-accent); }
+.av-node text { fill:currentColor; font:bold 15px var(--anvil-sans); text-anchor:middle; }
+.av-node .av-address { font:13px var(--anvil-mono); }
+.av-link { fill:none; stroke:var(--anvil-wire); stroke-width:3; }
+.av-ui :is(.av-bar,.av-status) :focus-visible { outline-color:var(--anvil-ink); }
+.av-command, .av-disclosure {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:var(--anvil-space-2);
+}
+.av-command .av-icon { width:1rem; height:1rem; stroke-width:2; }
+.av-operation-note { font-size:var(--anvil-caption); color:var(--anvil-muted); padding-inline:var(--anvil-space-2); border-left:2px solid var(--anvil-control); }
+.av-disclosure::before {
+  content:"";
+  width:.5rem;
+  height:.5rem;
+  border:solid currentColor;
+  border-width:0 2px 2px 0;
+  transform:rotate(-45deg);
+}
+.av-disclosure[aria-expanded=true]::before { transform:translateY(-2px) rotate(45deg); }

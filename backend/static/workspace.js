@@ -1,3 +1,4 @@
+import { mountEngineeringDesk, navigationIcon } from "./ui/desk.mjs";
 // Keep the existing controllers and element IDs; give each task its own page.
 const labels = { projects: "Escenarios", editor: "Editor", catalog: "Catálogo", config: "Configuración", telemetry: "Telemetría", hmi: "HMI" };
 
@@ -34,8 +35,9 @@ export function initWorkspace() {
   const nav = document.createElement("nav");
   nav.className = "workspace-navigation";
   nav.setAttribute("aria-label", "Navegación principal");
-  nav.innerHTML = `<div class="navigation-label">LABORATORIO</div>${["projects", "editor", "catalog", "telemetry", "hmi"].map((view, index) => `<button type="button" data-workspace-view="${view}" aria-controls="page-${view}"${view === "hmi" ? ' hidden data-hmi-navigation' : ""}><span class="navigation-icon" aria-hidden="true">${["▦", "◇", "+", "∿", "▤"][index]}</span>${labels[view]}</button>`).join("")}`;
-  nav.append(footer);
+  nav.innerHTML = `<div class="navigation-label">Área de trabajo</div>${["projects", "editor", "catalog", "telemetry", "hmi"].map((view, index) => `<button type="button" data-workspace-view="${view}" aria-controls="page-${view}"${view === "hmi" ? ' hidden data-hmi-navigation' : ""}><span class="navigation-icon" aria-hidden="true">${navigationIcon(index)}</span>${labels[view]}</button>`).join("")}`;
+  footer.classList.add("av-status");
+  document.querySelector(".app-shell").append(footer);
   workspace.prepend(nav);
   function page(view, title, description, actions = "") {
     const section = document.createElement("section");
@@ -47,18 +49,19 @@ export function initWorkspace() {
     workspace.append(section);
     return section;
   }
-  const projectPage = page("projects", "Tus escenarios", "Crea, importa y organiza tus laboratorios OT.");
+  const projectPage = page("projects", "Escenarios", "Crea, importa y organiza tus laboratorios OT.");
   projectPage.querySelector(".page-actions").append(document.getElementById("new-scenario-button"));
   document.getElementById("new-scenario-button").textContent = "Nuevo escenario";
-  document.getElementById("new-scenario-button").className = "button button-primary";
+  document.getElementById("new-scenario-button").className = "button button-primary av-button av-button--primary";
   projects.querySelector(".section-heading").remove();
   projectPage.append(projects, deletion);
-  const editorPage = page("editor", "Diseña tu laboratorio", "Coloca sensores y actuadores por libre. Añade después los PLCs y conecta sus señales.", '<button type="button" class="button button-secondary" data-workspace-view="config">Configurar selección</button><button type="button" class="button button-primary" data-workspace-view="catalog">Añadir sensor, actuador o PLC</button>');
+  const editorPage = page("editor", "Vista de red", "Coloca sensores y actuadores por libre. Añade después los PLCs y conecta sus señales.", '<button type="button" class="button button-secondary" data-workspace-view="config">Configurar selección</button><button type="button" class="button button-primary" data-workspace-view="catalog">Añadir sensor, actuador o PLC</button>');
   const network = document.querySelector(".scenario-meta label:last-child");
   network.classList.add("network-setting");
   canvas.querySelector(".canvas-toolbar").append(network);
   editorPage.append(canvas);
-  const catalogPage = page("catalog", "Añade elementos y dispositivos", "Construye primero la planta con sensores y actuadores. Después añade los controladores.", '<button type="button" class="button button-secondary" data-workspace-view="editor">Volver al editor</button>');
+  mountEngineeringDesk(editorPage, nav);
+  const catalogPage = page("catalog", "Catálogo de equipos", "Construye primero la planta con sensores y actuadores. Después añade los controladores.", '<button type="button" class="button button-secondary" data-workspace-view="editor">Volver al editor</button>');
   catalog.querySelector(".section-heading").remove();
   catalog.querySelector(".section-help").remove();
   catalogPage.append(catalog);

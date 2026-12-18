@@ -29,7 +29,7 @@ class FrontendTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("text/html", response.headers["content-type"])
-        self.assertIn("OT SCENARIO BUILDER", response.text)
+        self.assertIn("Ingeniería OT", response.text)
         self.assertIn("event-log", response.text)
         self.assertIn('id="restart-button"', response.text)
 
@@ -87,14 +87,14 @@ class FrontendTests(unittest.TestCase):
         app = self.client.get("/app.js").text
         live_view = self.client.get("/hmi-live-view.js").text
         workspace = self.client.get("/workspace.js").text
-        styles = self.client.get("/workspace.css").text
+        styles = self.client.get("/ui/operations.css").text
         self.assertIn('setHmiFreshness, updateHmiLiveView', app)
         self.assertIn('export function setHmiFreshness', live_view)
         self.assertIn('output.dataset.stale = "true"', live_view)
         self.assertIn('control.disabled = true', live_view)
         self.assertIn('className = "hmi-stale-banner"', live_view)
         self.assertIn('data-hmi-read-time', workspace)
-        self.assertIn('.hmi-console-values[data-stale="true"] .hmi-command-wrap', styles)
+        self.assertIn('.hmi-console-values[data-stale=true] :is(.hmi-command-wrap,[data-hmi-ack])', styles)
         self.assertIn('.hmi-synoptic.is-stale', styles)
 
     def test_hmi_live_view_module_is_served_as_javascript(self) -> None:
@@ -229,14 +229,14 @@ class FrontendTests(unittest.TestCase):
 
     def test_compact_editor_and_anvil_logo_are_included(self) -> None:
         page = self.client.get("/").text
-        style = (Path(__file__).resolve().parents[1] / "static/workspace.css").read_text()
+        style = (Path(__file__).resolve().parents[1] / "static/ui/editor.css").read_text()
         favicon = self.client.get("/favicon.svg").text
-        self.assertIn('class="brand-mark" src="/favicon.svg?', page)
-        self.assertIn(".page-editor .page-heading p { display: none; }", style)
-        self.assertIn(".page-editor .canvas-toolbar", style)
-        self.assertIn("linearGradient id=\"anvil-steel\"", favicon)
-        self.assertIn("left horn, broad face, waist, and solid base", favicon)
-        self.assertIn("stop-color=\"#fff0cf\"", favicon)
+        self.assertIn('<svg class="brand-mark" viewBox="0 0 36 32"', page)
+        self.assertRegex(style, r"\.page-editor \.page-heading p[^{}]*\{[^}]*display:\s*none")
+        self.assertIn(".canvas-toolbar", style)
+        self.assertIn('aria-label="Anvil"', favicon)
+        self.assertIn('fill="#124a70"', favicon)
+        self.assertIn('fill="#deeffd"', favicon)
 
     def test_legacy_field_migration_is_exposed_as_a_separate_copy_action(self) -> None:
         page = self.client.get("/")
@@ -268,14 +268,15 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("memory / limit >= 0.9", resource_alerts)
         self.assertIn("runtime.cpu_percent >= 80", resource_alerts)
         self.assertIn('resource-alerts.js?v=runtime-resource-warnings-20261016', source)
-        self.assertIn(".node-resource-warning", (BACKEND_DIR / "static" / "style.css").read_text(encoding="utf-8"))
+        self.assertIn(".node-resource-warning", (BACKEND_DIR / "static" / "ui" / "editor.css").read_text(encoding="utf-8"))
         card = (BACKEND_DIR / "static" / "nodes" / "card.js").read_text(encoding="utf-8")
         self.assertIn('data-runtime-error hidden', card)
-        styles = (BACKEND_DIR / "static" / "style.css").read_text(encoding="utf-8")
-        self.assertIn(".node-runtime-error[hidden] { display: none; }", styles)
+        styles = (BACKEND_DIR / "static" / "ui" / "editor.css").read_text(encoding="utf-8")
+        self.assertIn("[hidden]", self.client.get("/ui/controls.css").text)
+        self.assertIn(".node-runtime-error", self.client.get("/ui/controls.css").text)
         app_source = (BACKEND_DIR / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn('canvas.js?v=runtime-metrics-timestamp-20261023', app_source)
-        self.assertIn('style.css?v=runtime-resource-warnings-20261016', self.client.get("/").text)
+        self.assertIn('/ui/application.css', self.client.get("/").text)
 
     def test_resource_alert_module_is_served_as_javascript(self) -> None:
         response = self.client.get("/resource-alerts.js")
@@ -448,8 +449,8 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("data-exercise-add-step", editor.text)
         self.assertIn('"fault"', editor.text)
         self.assertIn("isBooleanFieldProperty", editor.text)
-        self.assertIn("exercise-sequence-step", self.client.get("/runtime.css").text)
-        self.assertIn("runtime.css?v=telemetry-screen-fix-20261013", page.text)
+        self.assertIn("exercise-sequence-step", self.client.get("/ui/controls.css").text)
+        self.assertIn("/ui/application.css", page.text)
         self.assertIn('"audit_sequence"', editor.text)
         self.assertIn("Secuencia ordenada de eventos", editor.text)
         self.assertIn('data-exercise-objective-field="event_types"', editor.text)
@@ -470,7 +471,7 @@ class FrontendTests(unittest.TestCase):
     def test_frontend_modules_are_served(self) -> None:
         app_response = self.client.get("/app.js")
         events_response = self.client.get("/events.js")
-        styles_response = self.client.get("/events.css")
+        styles_response = self.client.get("/ui/editor.css")
 
         self.assertEqual(app_response.status_code, 200)
         self.assertIn("javascript", app_response.headers["content-type"])
@@ -576,7 +577,7 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('status === "missing"', inspector.text)
         self.assertIn("active && missing", inspector.text)
         self.assertIn("|| missing ? \"disabled\"", inspector.text)
-        self.assertIn('runtime-missing .node-state', self.client.get("/style.css").text)
+        self.assertIn('runtime-missing .node-state', self.client.get("/ui/editor.css").text)
 
     def test_node_runtime_health_diagnostics_are_rendered_safely(self) -> None:
         inspector = self.client.get("/inspector.js")
@@ -856,11 +857,11 @@ class FrontendTests(unittest.TestCase):
 
     def test_field_editor_exposes_frozen_sensor_fault_and_map_quality(self) -> None:
         editor = self.client.get("/field-editor.js")
-        styles = self.client.get("/process-map.css")
+        styles = self.client.get("/ui/editor.css")
         self.assertIn("Simular fallo: congelar última lectura", editor.text)
         self.assertIn("Restaurar sensor", editor.text)
         self.assertIn("Fallo simulado; lectura congelada.", editor.text)
-        self.assertIn('.field-live[data-quality=fault]::before', styles.text)
+        self.assertRegex(styles.text, r"\.field-live[^{}]*\[data-quality=fault\]::before")
 
     def test_field_editor_exposes_configurable_process_pipe(self) -> None:
         editor = self.client.get("/field-editor.js")
@@ -905,7 +906,7 @@ class FrontendTests(unittest.TestCase):
     def test_field_solver_nonconvergence_is_visible_and_accessible(self) -> None:
         editor = self.client.get("/field-editor.js")
         index = self.client.get("/")
-        styles = self.client.get("/process-map.css")
+        styles = self.client.get("/ui/editor.css")
         self.assertIn("snapshot?.process_solver", editor.text)
         self.assertIn("no alcanzó estabilidad", editor.text)
         self.assertIn("snapshot?.process_cycle", editor.text)

@@ -1,3 +1,4 @@
+import { equipmentIcon } from "../ui/equipment.mjs";
 export function escapeNodeText(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -17,7 +18,7 @@ export function renderDeviceCard({ type, name, icon, kind, ip, endpointLabel = "
   return `
     <article class="device-node device-node--${escapeNodeText(type)}">
       <header class="device-node-header">
-        <span class="device-node-icon" aria-hidden="true">${escapeNodeText(icon)}</span>
+        <span class="device-node-icon" aria-hidden="true">${equipmentIcon(type) || escapeNodeText(icon)}</span>
         <div class="device-node-title">
           <small>${escapeNodeText(kind)}</small>
           <strong title="${escapeNodeText(name)}">${escapeNodeText(name)}</strong>

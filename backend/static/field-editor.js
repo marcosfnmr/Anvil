@@ -1,3 +1,4 @@
+import { equipmentIcon } from "./ui/equipment.mjs";
 import { registerNodeType } from './nodes/registry.js?v=field-live-3';
 import { s7Signals } from './components/remote_input.js?v=s7-explicit-addresses-1';
 
@@ -58,7 +59,7 @@ for (const [type,label] of Object.entries(labels)) registerNodeType(`field-${typ
       ...(type === 'flow_splitter' ? {split_ratio_pct:50,split_mode:'ratio'} : {}),
       ...(type === 'flow_mixer' ? {pressure_drop_kpa:0,reference_flow_lpm:100} : {}),
       ...(type === 'reactor' ? {volume_liters:1000,initial_concentration_mg_l:100,feed_concentration_mg_l:100,reaction_rate_per_min:0.1} : {})}),
-  render: field => `<article class="device-node independent-field" data-object-id="${esc(field.object_id)}"><header class="device-node-header"><span class="device-node-icon">${icons[type]}</span><span class="device-node-title"><strong>${esc(field.name)}</strong><small>${label} · campo</small></span></header><div class="field-live" role="status" aria-live="off" data-quality="stopped">Sin lectura · escenario detenido</div><div class="field-node-ports">${ports(field).map(p=>`<span data-node-port="${p.name}">${p.direction==='input'?'◀':'▶'} ${p.label}</span>`).join('')}${processPorts(field).map(p=>`<span class="physical-port">${p.direction==='input'?'◀':'▶'} ${p.label}</span>`).join('')}</div><button type="button" data-open-field="${esc(field.object_id)}">Configurar y conectar</button></article>`,
+  render: field => `<article class="device-node independent-field" data-object-id="${esc(field.object_id)}"><header class="device-node-header"><span class="device-node-icon">${equipmentIcon("field-" + type) || icons[type]}</span><span class="device-node-title"><strong>${esc(field.name)}</strong><small>${label} · campo</small></span></header><div class="field-live" role="status" aria-live="off" data-quality="stopped">Sin lectura · escenario detenido</div><div class="field-node-ports">${ports(field).map(p=>`<span data-node-port="${p.name}">${p.direction==='input'?'◀':'▶'} ${p.label}</span>`).join('')}${processPorts(field).map(p=>`<span class="physical-port">${p.direction==='input'?'◀':'▶'} ${p.label}</span>`).join('')}</div><button type="button" data-open-field="${esc(field.object_id)}">Configurar y conectar</button></article>`,
 });
 
 export class FieldEditor {
@@ -216,7 +217,7 @@ export class FieldEditor {
     const nodes=new Map(Object.entries(this.canvas.exportNodes()).map(([id,n])=>[n.data.object_id||n.data.node_id,this.canvas.element.querySelector(`#node-${id}`)]));
     const quality=new Map((this.snapshot?.connections||[]).map(c=>[c.connection_id,c.quality]));
     const links=[...this.canvas.signalConnections.map(link=>({link,type:'signal'})),...this.canvas.processConnections.map(link=>({link,type:'process'}))];
-    this.svg.innerHTML='<defs><marker id="field-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="#68d4b2"/></marker></defs>'+links.map(({link:l,type})=>{
+    this.svg.innerHTML='<defs><marker id="field-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6"/></marker></defs>'+links.map(({link:l,type})=>{
       const a=nodes.get(l.source.object_id||l.source.node_id),b=nodes.get(l.target.object_id||l.target.node_id);if(!a||!b)return '';
       const zoom=this.canvas.editor.zoom||1;
       const fromPort=type==='process'?null:l.source.kind==='field'?a.querySelector(`[data-node-port="${l.source.port}"]`):null;

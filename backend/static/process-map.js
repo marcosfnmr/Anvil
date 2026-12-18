@@ -1,3 +1,4 @@
+import { equipmentIcon } from "./ui/equipment.mjs";
 import { plcControlLinks } from "./plc-control-links.mjs?v=complete-plc-logic-links-20261026";
 // Legacy components stay attached to their controller; independent objects use FieldEditor.
 const escape = (value) => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#039;');
@@ -175,7 +176,7 @@ export class ProcessMap {
           this.positions[key] = position;
         }
         occupied.push({ ...position, w: 270, h: 190 });
-        return `<article class="field-node" tabindex="0" data-field-key="${escape(key)}" data-parent-id="${escape(node.data.node_id)}" data-parent-drawflow="${id}" data-component-index="${index}" data-component-type="${escape(component.type)}" aria-label="${escape(labels[component.type] || component.type)} ${escape(component.name)} de ${escape(node.data.name)}"><header><span class="field-icon" aria-hidden="true">${icons[component.type] || 'IO'}</span><div><strong>${escape(component.name)}</strong><small>${escape(labels[component.type] || component.type)} · ${escape(node.data.name)}</small></div></header><div class="field-values">Sin lectura</div><footer><button type="button" data-configure-legacy>Configurar</button><small>Integrado en PLC · escenario anterior</small><button type="button" data-workspace-view="catalog">Añadir independiente</button></footer></article>`;
+        return `<article class="field-node" tabindex="0" data-field-key="${escape(key)}" data-parent-id="${escape(node.data.node_id)}" data-parent-drawflow="${id}" data-component-index="${index}" data-component-type="${escape(component.type)}" aria-label="${escape(labels[component.type] || component.type)} ${escape(component.name)} de ${escape(node.data.name)}"><header><span class="field-icon" aria-hidden="true">${equipmentIcon("field-" + component.type) || icons[component.type] || 'IO'}</span><div><strong>${escape(component.name)}</strong><small>${escape(labels[component.type] || component.type)} · ${escape(node.data.name)}</small></div></header><div class="field-values">Sin lectura</div><footer><button type="button" data-configure-legacy>Configurar</button><small>Integrado en PLC · escenario anterior</small><button type="button" data-workspace-view="catalog">Añadir independiente</button></footer></article>`;
       });
     }).join('');
     Object.keys(this.positions).forEach((key) => { if (!keys.has(key)) delete this.positions[key]; });
@@ -502,13 +503,13 @@ export class ProcessMap {
     const minX = Math.min(...elements.map((e) => e.offsetLeft)), minY = Math.min(...elements.map((e) => e.offsetTop));
     const maxX = Math.max(...elements.map((e) => e.offsetLeft+e.offsetWidth)), maxY = Math.max(...elements.map((e) => e.offsetTop+e.offsetHeight));
     const editor = this.canvas.editor;
-    const toolbar = document.querySelector('.canvas-toolbar');
-    const canvasTop = this.canvas.element.getBoundingClientRect().top;
-    const overlayBottom = Math.max(toolbar.getBoundingClientRect().bottom, this.controls.getBoundingClientRect().bottom);
-    const top = Math.max(toolbar.offsetHeight + 45, overlayBottom - canvasTop + 24);
-    editor.zoom = Math.min(1, Math.max(.2, Math.min((this.canvas.element.clientWidth-60)/(maxX-minX), (this.canvas.element.clientHeight-top-30)/(maxY-minY))));
+    // The toolbar occupies its own grid row. Fit only the visible diagram area.
+    const width = this.canvas.element.clientWidth, height = this.canvas.element.clientHeight;
+    const spanX = Math.max(1, maxX-minX), spanY = Math.max(1, maxY-minY);
+    editor.zoom = Math.min(1, Math.max(.2, Math.min((width-48)/spanX, (height-48)/spanY)));
     editor.zoom_last_value = editor.zoom;
-    editor.canvas_x = 30-minX*editor.zoom; editor.canvas_y = top-minY*editor.zoom;
+    editor.canvas_x = Math.max(24, (width-spanX*editor.zoom)/2)-minX*editor.zoom;
+    editor.canvas_y = Math.max(24, (height-spanY*editor.zoom)/2)-minY*editor.zoom;
     editor.precanvas.style.transform = `translate(${editor.canvas_x}px, ${editor.canvas_y}px) scale(${editor.zoom})`;
     this.canvas.viewport?.refresh();
   }

@@ -1,0 +1,96 @@
+.av-app:not([data-workspace]) .app-shell { visibility:hidden; }
+.app-shell { height:100dvh; display:grid; grid-template-rows:auto minmax(0,1fr) auto; grid-template-columns:minmax(0,1fr); }
+.topbar {
+  display:grid; grid-template-columns:auto auto minmax(0,1fr); align-items:center;
+  gap:0 var(--anvil-space-4); background:var(--anvil-brand); color:var(--anvil-ink);
+  font-size:var(--anvil-label); max-height:35dvh; overflow:auto;
+}
+.av-app .brand { display:flex; align-items:center; gap:var(--anvil-space-2); padding-inline:var(--anvil-space-4); height:2.75rem; color:inherit; text-decoration:none; }
+.brand-mark { width:2rem; height:2rem; color:var(--anvil-selection); }
+.brand strong { letter-spacing:.12em; font-size:1.125rem; }
+.brand small,.scenario-meta label > span,.empty-icon,.drag-handle { display:none; }
+.workspace-title { border-left:1px solid var(--anvil-selection); padding-left:var(--anvil-space-4); }
+.scenario-meta { min-width:0; }
+.scenario-meta input { color:var(--anvil-ink); background:transparent; border-color:transparent; font-weight:600; }
+.scenario-meta input:hover { border-color:var(--anvil-selection); }
+.topbar :is(.brand,.scenario-meta input):focus-visible,.av-status a:focus-visible { outline-color:var(--anvil-ink); }
+.topbar-actions {
+  grid-column:1/-1; display:flex; align-items:center; gap:var(--anvil-space-1); flex-wrap:wrap;
+  padding:var(--anvil-space-1) var(--anvil-space-3); background:var(--anvil-panel);
+  border-bottom:var(--anvil-border); color:var(--anvil-text);
+}
+.av-app[data-workspace=projects] :is(.scenario-meta,.topbar-actions > :not(#help-button,.auth-action,[data-account])) { display:none; }
+.topbar-actions .button-secondary,.av-dock button { border-color:transparent; color:var(--anvil-brand); }
+.account-badge { margin-left:auto; font-size:var(--anvil-caption); padding-inline:var(--anvil-space-2); overflow-wrap:anywhere; }
+.status-pill { display:flex; gap:var(--anvil-space-2); align-items:center; padding:var(--anvil-space-1) var(--anvil-space-2); font-weight:600; background:var(--anvil-bg); border:var(--anvil-border); border-radius:var(--anvil-radius-sm); }
+.topbar-actions .av-command { padding-inline:var(--anvil-space-2); }
+.topbar-actions .av-command.button-primary { padding-inline:var(--anvil-space-4); }
+.topbar-actions .av-command:disabled { color:var(--anvil-muted); opacity:1; background:var(--anvil-bg); border-color:var(--anvil-line); font-weight:400; }
+.topbar-actions .av-command:disabled svg { opacity:.65; }
+.status-dot,.mini-status,.telemetry-state-dot { display:inline-block; width:.5rem; height:.5rem; border-radius:50%; background:currentColor; }
+.status-running,.mini-status.running,.runtime-running .node-state { color:var(--anvil-success); }
+.status-error,.mini-status.error,.runtime-error .node-state,.runtime-unhealthy .node-state { color:var(--anvil-danger); }
+.status-partial,.status-deploying,.status-paused,.mini-status.paused,.mini-status.partial,.runtime-paused .node-state { color:var(--anvil-warning); }
+.deployment-elapsed { font-family:var(--anvil-mono); }
+.workspace { display:grid; grid-template-columns:var(--anvil-nav) minmax(0,1fr); grid-template-rows:minmax(0,1fr); }
+.workspace-navigation { border-right:var(--anvil-border); background:var(--anvil-panel); overflow:auto; }
+.navigation-label,.av-app .av-tree h2 { background:var(--anvil-raised); padding:var(--anvil-space-2) var(--anvil-space-3); font-size:var(--anvil-label); font-weight:600; }
+.workspace-navigation button { border:0; border-radius:0; display:flex; align-items:center; text-align:left; gap:var(--anvil-space-2); width:100%; min-height:2.25rem; padding-inline:var(--anvil-space-4); font-weight:400; }
+.navigation-icon { display:flex; color:var(--anvil-brand); }
+.workspace-navigation :is([aria-current],[aria-pressed=true]),.scenario-item.active {
+  background:var(--anvil-selection); color:var(--anvil-brand); font-weight:600;
+  box-shadow:inset 3px 0 var(--anvil-accent);
+}
+.av-tree { display:none; }
+[data-workspace=editor] .av-tree { display:block; margin-top:var(--anvil-space-3); }
+.av-tree summary { padding:var(--anvil-space-2) var(--anvil-space-3); color:var(--anvil-text); font-size:var(--anvil-label); }
+.av-tree button { padding-left:var(--anvil-space-6); }
+.av-tree button span,.scenario-item strong { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.av-tree button svg { width:1.5rem; height:1rem; flex:none; }
+.av-tree p,.av-inspect p { padding:var(--anvil-space-4); font-size:var(--anvil-label); }
+.av-status { justify-content:space-between; }
+.av-app .av-status :is(a,span) { color:var(--anvil-ink); }
+.av-app .av-status .offline { text-decoration:underline double; }
+.workspace-page { min-width:0; overflow:auto; padding:var(--anvil-space-5); }
+.page-heading { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:var(--anvil-space-3); margin-bottom:var(--anvil-space-4); }
+.page-heading p { font-size:var(--anvil-label); margin-top:var(--anvil-space-1); }
+.page-heading h1:focus { outline:none; }
+.scenario-tools,.catalog-controls,.inspector-heading,.telemetry-toolbar,.hmi-console-toolbar {
+  background:var(--anvil-panel); border:var(--anvil-border); padding:var(--anvil-space-3); margin-bottom:var(--anvil-space-3);
+}
+.scenario-list { background:var(--anvil-panel); border:var(--anvil-border); }
+.scenario-item { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(12rem,24%); align-items:center; gap:var(--anvil-space-3); width:100%; padding:var(--anvil-space-3); text-align:left; border:0; border-radius:0; }
+.scenario-item + .scenario-item { border-top:var(--anvil-border); }
+.scenario-item small { font-size:var(--anvil-label); font-weight:400; }
+.scenario-list > :not(button.scenario-item) { margin:var(--anvil-space-3); }
+.right-panel-footer { margin-top:var(--anvil-space-4); }
+.right-panel-footer:has(button:disabled),.scenario-tools button:disabled { display:none; }
+.catalog-controls { display:grid; gap:var(--anvil-space-3); }
+.catalog-search { max-width:36rem; }
+.catalog-count { font-size:var(--anvil-caption); }
+.catalog-filters [aria-pressed=true],.viewport-controls [aria-pressed=true] { border-color:var(--anvil-accent); background:var(--anvil-selection); color:var(--anvil-brand); }
+.catalog-group > header { display:flex; align-items:center; justify-content:space-between; gap:var(--anvil-space-3); margin-block:var(--anvil-space-4) var(--anvil-space-2); }
+.catalog-group p { font-size:var(--anvil-label); }
+.catalog-items { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,18rem),1fr)); gap:var(--anvil-space-2); }
+.palette-node { display:grid; grid-template-columns:3rem minmax(0,1fr) auto; align-items:start; text-align:left; gap:var(--anvil-space-2); padding:var(--anvil-space-3); border:var(--anvil-border); font-weight:400; }
+.palette-node:hover { border-color:var(--anvil-accent); background:var(--anvil-selection); }
+.palette-copy,.palette-add { display:grid; gap:var(--anvil-space-1); overflow-wrap:anywhere; }
+.palette-add { justify-items:center; color:var(--anvil-accent); }
+.palette-add b { font-size:var(--anvil-heading); }
+.palette-icon,.device-node-icon,.field-icon { display:grid; place-items:center; font-size:var(--anvil-caption); font-weight:600; color:var(--anvil-brand); background:var(--anvil-raised); min-height:2.5rem; }
+:is(.device-node-icon,.field-icon,.palette-icon,.hmi-synoptic-node) .av-equipment { position:static; width:100%; height:auto; pointer-events:none; }
+@media(max-width:60rem) {
+  .workspace { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
+  .workspace-navigation { display:flex; flex-wrap:wrap; border-bottom:var(--anvil-border); }
+  .workspace-navigation > button { flex:1; justify-content:center; padding:var(--anvil-space-1); font-size:var(--anvil-caption); }
+  .navigation-label,.navigation-icon,[data-workspace=editor] .av-tree,.workspace-title { display:none; }
+  .topbar { grid-template-columns:auto minmax(0,1fr); gap:0; }
+  .workspace-page { padding:var(--anvil-space-3); }
+}
+@media(max-width:40rem) {
+  .scenario-item { grid-template-columns:auto minmax(0,1fr); gap:var(--anvil-space-1); }
+  .scenario-item strong { grid-column:1/-1; }
+  .account-badge { margin-left:0; }
+  .topbar-actions { padding:var(--anvil-space-1); }
+  .av-app .brand { padding-inline:var(--anvil-space-2); }
+}

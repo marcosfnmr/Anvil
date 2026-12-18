@@ -5,7 +5,7 @@ function startupError(error) {
   failed = true;
   const panel = document.createElement('section');
   panel.setAttribute('role', 'alert');
-  panel.style.cssText = 'position:fixed;z-index:10000;inset:24px auto auto 24px;max-width:620px;padding:24px;background:#172231;color:#fff;border:2px solid #ffba68;border-radius:12px';
+  panel.className = 'av-startup-error';
   const title = document.createElement('h2');
   title.textContent = 'No se pudo iniciar la interfaz';
   const detail = document.createElement('p');
@@ -37,12 +37,12 @@ async function installAuthenticationGate() {
 
   document.querySelector('.app-shell')?.setAttribute('inert', '');
   const gate = document.createElement('div');
-  gate.className = 'auth-gate';
+  gate.className = 'auth-gate av-ui';
   gate.setAttribute('role', 'dialog');
   gate.setAttribute('aria-modal', 'true');
   gate.setAttribute('aria-labelledby', 'auth-title');
   const setup = auth.setup_required;
-  gate.innerHTML = `<form class="auth-card" id="auth-form"><span class="eyebrow">ANVIL · ACCESO</span><h1 id="auth-title">${setup ? 'Configura la cuenta administradora' : 'Inicia sesión'}</h1><p>${setup ? 'Crea la primera cuenta. El token de configuración se define en el entorno del servidor.' : 'Usa tu cuenta de Anvil para continuar.'}</p><label>Correo electrónico<input name="email" type="email" autocomplete="username" required maxlength="254"></label><label>Contraseña<input name="password" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required minlength="${setup ? '12' : '1'}" maxlength="128"></label>${setup && auth.bootstrap_enabled ? '<label>Token inicial<input name="token" type="password" autocomplete="off" required minlength="32" maxlength="256"></label>' : ''}${setup && !auth.bootstrap_enabled ? '<p class="auth-error" role="alert">El administrador debe configurar ANVIL_BOOTSTRAP_TOKEN con al menos 32 caracteres y reiniciar el servidor.</p>' : ''}<p class="auth-error" id="auth-error" role="alert" hidden></p><button class="button button-primary" type="submit" ${setup && !auth.bootstrap_enabled ? 'disabled' : ''}>${setup ? 'Crear cuenta y entrar' : 'Entrar'}</button></form>`;
+  gate.innerHTML = `<form class="auth-card" id="auth-form"><span class="eyebrow">ANVIL · ACCESO</span><h1 id="auth-title">${setup ? 'Configura la cuenta administradora' : 'Inicia sesión'}</h1><p>${setup ? 'Crea la primera cuenta. El token de configuración se define en el entorno del servidor.' : 'Usa tu cuenta de Anvil para continuar.'}</p><label>Correo electrónico<input name="email" type="email" autocomplete="username" required maxlength="254"></label><label>Contraseña<input name="password" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required minlength="${setup ? '12' : '1'}" maxlength="128"></label>${setup && auth.bootstrap_enabled ? '<label>Token inicial<input name="token" type="password" autocomplete="off" required minlength="32" maxlength="256"></label>' : ''}${setup && !auth.bootstrap_enabled ? '<p class="auth-error" role="alert">El administrador debe configurar ANVIL_BOOTSTRAP_TOKEN con al menos 32 caracteres y reiniciar el servidor.</p>' : ''}<p class="auth-error" id="auth-error" role="alert" hidden></p><button class="button button-primary av-button av-button--primary" type="submit" ${setup && !auth.bootstrap_enabled ? 'disabled' : ''}>${setup ? 'Crear cuenta y entrar' : 'Entrar'}</button></form>`;
   document.body.append(gate);
   const form = gate.querySelector('form');
   form.elements.email.focus();

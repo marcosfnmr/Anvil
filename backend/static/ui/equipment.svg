@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="scada" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="white">
+      <path d="M42 46h12l3 11h10v3H29v-3h10z" fill="#c6dce9"/>
+      <rect x="11" y="4" width="74" height="44" rx="3"/>
+      <path fill="#174966" d="M16 9h64v33H16z"/>
+      <path d="M21 33h9l7-13 9 10 8-15 8 9h12" stroke="#65e1ce" fill="none"/>
+    </g>
+  </symbol>
+  <symbol id="hmi" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" fill="#d4e5ef" stroke-linejoin="round">
+      <rect x="8" y="7" width="80" height="50" rx="5"/>
+      <path d="M15 14h53v36H15z" fill="white"/>
+      <path d="M24 24h12v17H24zM48 21h11v14H48z" fill="#92d9d3"/>
+      <path d="M36 33h6v-6h6M74 21h7m-7 10h7"/>
+      <circle cx="77.5" cy="43" r="3" fill="currentColor"/>
+    </g>
+  </symbol>
+  <symbol id="switch" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#c6dce9">
+      <path d="M4 28 15 14h66l11 14v21H4z"/>
+      <path d="M4 28h88v21H4z" fill="white"/>
+      <path d="M11 35h9v7h-9zm15 0h9v7h-9zm15 0h9v7h-9zm15 0h9v7h-9z" fill="currentColor"/>
+      <path d="M73 36h12m-12 5h8" stroke="#007d73"/>
+    </g>
+  </symbol>
+  <symbol id="plc" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef">
+      <path d="M4 27h88v10H4zM11 6h74v52H11z"/>
+      <path d="M11 16h74v32H11z" fill="white"/>
+      <path d="M11 16h32v32H11z" fill="#174966"/>
+      <path d="M43 6v52M57 6v52M71 6v52M50 23v12m14-12v12m14-12v12"/>
+      <path d="M17 23h18M17 29h9" stroke="#65e1ce" stroke-width="3"/>
+      <path d="M18 37h10v6H18z" stroke="white" fill="none" stroke-width="1.5"/>
+    </g>
+  </symbol>
+  <symbol id="io" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#c6dce9">
+      <path d="M9 14h78v36H9z"/>
+      <path d="M15 7h66v14H15zM15 43h66v14H15z" fill="white"/>
+      <path d="M26 7v14M37 7v14M48 7v14M59 7v14M70 7v14M26 43v14M37 43v14M48 43v14M59 43v14M70 43v14"/>
+      <path d="M18 28h12v8H18z" fill="currentColor"/>
+      <path d="M39 32h39" stroke="#007d73" stroke-width="5" stroke-dasharray="5 6"/>
+    </g>
+  </symbol>
+  <symbol id="tank" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" fill="white">
+      <path d="M25 13h46v39c0 11-46 11-46 0z"/>
+      <path d="M25 32q23 10 46 0v20c0 11-46 11-46 0z" fill="#92d9d3"/>
+      <ellipse cx="48" cy="13" rx="23" ry="8" fill="#d4e5ef"/>
+    </g>
+  </symbol>
+  <symbol id="pump" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#c6dce9">
+      <path d="M33 44 24 59h48L62 44M10 27h22v10H10zM46 8h38v10H60"/>
+      <circle cx="47" cy="31" r="23" fill="white"/>
+      <path d="M39 18v26l22-13z" fill="#92d9d3"/>
+    </g>
+  </symbol>
+  <symbol id="valve" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="white">
+      <path d="M5 38h86M48 38V14M31 13h34"/>
+      <path d="M17 20v36l62-36v36z" fill="#d4e5ef"/>
+      <circle cx="48" cy="38" r="6" fill="#92d9d3"/>
+    </g>
+  </symbol>
+  <symbol id="sensor" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" fill="white">
+      <path d="M44 44h8v15h-8zM37 53h22"/>
+      <circle cx="48" cy="26" r="22"/>
+      <path d="M33 27a15 15 0 0 1 30 0" fill="none" stroke="#007d73" stroke-width="4"/>
+      <path d="M48 30 58 18"/><circle cx="48" cy="30" r="3" fill="currentColor"/>
+    </g>
+  </symbol>
+  <symbol id="motor" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M5 32h86M24 55h48"/><circle cx="48" cy="31" r="24"/><path d="M36 42V20l12 15 12-15v22" fill="none"/></g>
+  </symbol>
+  <symbol id="drive" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><rect x="14" y="6" width="68" height="52" rx="3"/><path d="M14 58 82 6M22 18h22m-22 6h22M52 44q6-14 12 0t12 0" fill="none"/></g>
+  </symbol>
+  <symbol id="heater" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M4 32h88"/><rect x="15" y="13" width="66" height="38" rx="4"/><path d="M15 32h8l6-11 9 22 10-22 10 22 9-22 6 11h8" fill="none"/></g>
+  </symbol>
+  <symbol id="pipe" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M12 22h72v20H12zM9 15h6v34H9zM81 15h6v34h-6z"/><path d="M24 29h48" stroke="white"/></g>
+  </symbol>
+  <symbol id="split" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M7 25h34V8h46v12H54v24h33v12H41V39H7z"/><path d="M69 10l7 4-7 4M69 46l7 4-7 4" fill="none"/></g>
+  </symbol>
+  <symbol id="merge" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M89 25H55V8H9v12h33v24H9v12h46V39h34z"/><path d="M70 28l7 4-7 4" fill="none"/></g>
+  </symbol>
+  <symbol id="reactor" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M23 15h50v26q0 17-25 17T23 41z"/><path d="M48 5v38M33 37l30 8M33 45l30-8"/><rect x="38" y="3" width="20" height="10"/></g>
+  </symbol>
+  <symbol id="di" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><rect x="10" y="8" width="76" height="48" rx="4"/><path d="M19 43h14V21h26v22h18" fill="none" stroke-width="4"/></g>
+  </symbol>
+  <symbol id="alarm" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M25 49V32a23 23 0 0 1 46 0v17M19 49h58v8H19zM13 16l7 6M83 16l-7 6M9 33h9m60 0h9"/><path d="M34 33q0-12 12-14" fill="none" stroke="white" stroke-width="4"/></g>
+  </symbol>
+  <symbol id="gateway" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><rect x="11" y="9" width="74" height="46" rx="3"/><path d="M25 23h46l-9-8m9 8-9 8M71 41H25l9-8m-9 8 9 8" fill="none"/></g>
+  </symbol>
+  <symbol id="policy" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M48 4 75 13v17Q75 49 48 60 21 49 21 30V13z"/><path d="m34 31 10 10 18-21" fill="none" stroke-width="4"/></g>
+  </symbol>
+  <symbol id="station" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M15 8h66v39H15zM15 47 5 56h86L81 47z"/><path d="m27 19 10 8-10 8m16 0h20" fill="none"/></g>
+  </symbol>
+  <symbol id="engineering" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M15 8h66v39H15zM15 47 5 56h86L81 47z"/><path d="M28 17v21m20-21v21m20-21v21"/><path d="M23 22h10v5H23zM43 30h10v5H43zM63 20h10v5H63z" fill="white"/></g>
+  </symbol>
+  <symbol id="control-valve" viewBox="0 0 96 64">
+    <g stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" fill="#d4e5ef"><path d="M5 40h86M48 40V20M30 19a18 15 0 0 1 36 0zM17 23v34l62-34v34z"/><circle cx="48" cy="40" r="6" fill="white"/></g>
+  </symbol>
+</svg>

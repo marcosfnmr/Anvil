@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sistema de diseño · Anvil</title>
+  <link rel="icon" href="../favicon.svg">
+  <link rel="stylesheet" href="../ui/components.css">
+  <link rel="stylesheet" href="../ui/operations.css">
+  <link rel="stylesheet" href="./catalog.css">
+  <script type="module" src="./catalog.js"></script>
+</head>
+<body class="av-ui">
+<a class="skip av-button" href="#contenido">Saltar al contenido</a>
+<header class="av-bar"><span class="logo"><svg viewBox="0 0 36 32" width="32" height="30" fill="currentColor" aria-hidden="true"><path d="M1 4h34v6h-5l-8 8H12L4 11h10l4 3 4-4H7zM12 20h10l6 8H6z"/></svg>ANVIL</span> <span>Sistema de diseño</span>
+  <button class="av-button av-button--sm" id="menu" aria-expanded="false" aria-controls="indice">Menú</button>
+</header>
+<div class="av-toolbar">
+  <a href="#red"><i data-icon="net"></i>Vista de red</a>
+  <a href="#simbolos"><i data-icon="grid"></i>Símbolos OT</a>
+  <div id="zoom"><button aria-label="Alejar">−</button><button title="Restablecer zoom">100 %</button><button aria-label="Acercar">+</button></div>
+</div>
+<div class="workspace">
+<aside>
+  <div class="av-pane-title">Biblioteca</div>
+  <nav id="indice" aria-label="Secciones del catálogo">
+    <p>Ingeniería</p>
+    <a href="#red"><i data-icon="net"></i>Vista de red</a>
+    <a href="#simbolos"><i data-icon="grid"></i>Símbolos OT</a>
+    <a href="#operacion"><i data-icon="pulse"></i>Operación y calidad</a>
+    <a href="#mandos"><i data-icon="button"></i>Mandos y diagnóstico</a>
+    <p>Fundamentos</p>
+    <a href="#color"><i data-icon="palette"></i>Color</a>
+    <a href="#tipo"><i data-icon="type"></i>Tipografía</a>
+    <a href="#medidas"><i data-icon="grid"></i>Espacio y forma</a>
+    <p>Componentes</p>
+    <a href="#botones"><i data-icon="button"></i>Botones</a>
+    <a href="#formularios"><i data-icon="form"></i>Formularios</a>
+    <a href="#estados"><i data-icon="pulse"></i>Estados y avisos</a>
+    <a href="#datos"><i data-icon="table"></i>Tablas y tarjetas</a>
+    <a href="#dialogos"><i data-icon="dialog"></i>Diálogos</a>
+    <p>Guías</p>
+    <a href="#acceso"><i data-icon="eye"></i>Accesibilidad</a>
+  </nav>
+  <a class="back" href="/"><i data-icon="back"></i>Volver a Anvil</a>
+</aside>
+<main id="contenido" tabindex="-1">
+  <div class="av-pane-title" id="route"></div>
+  <section id="red">
+    <div class="av-canvas" tabindex="0" role="region" aria-label="Topología de ejemplo">
+      <svg viewBox="0 0 800 500" id="network" aria-label="Red de cinco equipos">
+        <path class="av-link" d="M170 145V174H630V145M400 174V193M400 307V326M170 355V326H630V355"/>
+        <g id="protocols"></g>
+      </svg>
+    </div>
+    <div class="av-pane-title">Conexiones del equipo</div>
+    <table class="av-table"><thead><tr><th>Origen</th><th>Destino</th><th>Protocolo</th></tr></thead><tbody id="connections"></tbody></table>
+  </section>
+  <section id="simbolos"><h2 class="av-heading">Símbolos OT</h2>
+    <p>Selecciona un equipo para consultar sus propiedades y copiar el SVG.</p>
+    <div id="library"></div>
+  </section>
+  <section id="operacion">
+    <h2 class="av-heading">Operación y calidad</h2>
+    <p>Prueba la pérdida de lectura y comprueba cuándo se bloquea el mando simulado.</p>
+    <div class="av-card stack">
+      <label class="av-field">Calidad de la lectura
+        <select class="av-input" data-quality-choice>
+          <option value="good">Vigente</option><option value="stale">Obsoleta</option>
+          <option value="waiting">Sin dato</option><option value="error">Error de comunicación</option>
+        </select>
+      </label>
+      <div class="hmi-console-values" data-stale="false">
+        <article class="hmi-point" aria-live="polite">
+          <div class="hmi-point-main"><strong>PT-204 · Presión de impulsión</strong><span class="hmi-quality" data-quality="good">Vigente</span></div>
+          <output>2,8 bar</output>
+          <svg class="scada-trend" viewBox="0 0 180 36" role="img" aria-label="Tendencia con un intervalo sin datos">
+            <polyline points="0,24 14,23 28,15 42,20 56,19 70,12"/><polyline points="98,17 112,22 126,21 140,9 154,12 168,8 180,10"/>
+          </svg>
+          <small>El hueco indica un intervalo sin datos.</small>
+          <div class="hmi-command-wrap"><button type="button" class="av-button av-button--primary">Simular mando</button></div>
+        </article>
+      </div>
+      <output class="av-caption" data-quality-note>Lectura válida para la simulación.</output>
+    </div>
+  </section>
+  <section id="mandos"><h2 class="av-heading">Mandos y diagnóstico</h2>
+    <p>Prueba el ciclo de ejecución simulado y pliega el diagnóstico con Intro o Espacio.</p>
+    <div class="av-card stack">
+      <div class="row">
+        <button class="av-button av-command av-button--primary" type="button"><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg>Desplegar</button>
+        <button class="av-button av-command" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg>Reiniciar</button>
+        <button class="av-button av-command" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 5v14M17 5v14"/></svg>Pausar</button>
+        <button class="av-button av-command" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg>Reanudar</button>
+        <button class="av-button av-command av-button--danger" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg>Detener</button>
+      </div>
+      <output class="av-caption" data-run-state>Detenido</output>
+      <span class="av-operation-note">Despliegue reservado a administradores e instructores</span>
+      <div class="av-pane-title"><button type="button" class="av-button av-disclosure" aria-expanded="true" aria-controls="sample-log">Diagnóstico</button></div>
+      <div id="sample-log">Sin incidencias en la simulación local.</div>
+    </div>
+  </section>
+  <section id="color"><h2 class="av-heading">Color</h2>
+    <p>Selecciona una muestra para copiar su variable CSS.</p>
+    <div class="group-title">Superficies y texto</div><div class="swatches" id="surfaces"></div>
+    <div class="group-title">Acción y estado</div><div class="swatches" id="semantic"></div>
+  </section>
+  <section id="tipo"><h2 class="av-heading">Tipografía</h2><p>Texto de interfaz en la fuente del sistema y valores técnicos en monoespaciada.</p>
+    <div class="av-card type-list" id="samples"></div>
+  </section>
+  <section id="medidas"><h2 class="av-heading">Espacio y forma</h2>
+    <p>Escala de 4 px a tamaño base. Las medidas en rem se adaptan al tamaño de lectura.</p>
+    <div class="split"><div class="av-card"><h3>Espaciado</h3><div id="spacing"></div></div>
+    <div class="av-card"><h3>Bordes y elevación</h3><div id="radii"></div><div class="row"><span class="shadow">Tarjeta</span><span class="shadow high">Diálogo</span></div></div></div>
+  </section>
+  <section id="botones"><h2 class="av-heading">Botones</h2><p>Prueba cada acción o usa Tab para recorrer sus estados de foco.</p>
+    <div class="av-card"><div class="row" id="actions">
+      <button class="av-button av-button--primary"><i data-icon="plus"></i>Crear escenario</button>
+      <button class="av-button">Guardar</button>
+      <button class="av-button av-button--ghost">Cancelar</button>
+      <button class="av-button av-button--danger">Eliminar</button>
+    </div><hr><div class="row" id="sizes">
+      <button class="av-button av-button--sm">Compacto</button><button class="av-button">Estándar</button>
+      <button class="av-button av-button--lg">Grande</button>
+      <button class="av-button" disabled>Desactivado</button><button class="av-button" aria-busy="true" disabled>Guardando</button>
+    </div><output id="action-result" class="av-caption">Demostración local sin cambios en escenarios.</output></div>
+  </section>
+  <section id="formularios"><h2 class="av-heading">Formularios</h2><p>Las etiquetas son permanentes y cada error explica cómo corregirlo.</p>
+    <form class="av-card" id="demo" novalidate>
+      <div class="split">
+        <label class="av-field">Nombre del escenario<input class="av-input" placeholder="Planta norte" required aria-describedby="hint"><span id="hint" class="av-caption">Campo obligatorio</span></label>
+        <label class="av-field">Zona<select class="av-input"><option>Proceso</option><option>Supervisión</option></select></label>
+        <label class="av-field">Presión máxima (kPa)<input class="av-input" type="number" value="125" min="0" max="100" required aria-invalid="true" aria-describedby="limit"><span id="limit" class="av-error">Introduce un valor entre 0 y 100.</span></label>
+        <label class="av-field">Identificador<input class="av-input" value="PLC-01" disabled></label>
+      </div>
+      <div class="row"><label class="av-check"><input type="checkbox" checked>Mostrar tendencias</label><button class="av-button" type="submit">Validar ejemplo</button></div>
+      <output id="validation" class="av-caption"></output>
+    </form>
+  </section>
+  <section id="estados"><h2 class="av-heading">Estados y avisos</h2><p>El texto identifica el estado incluso sin distinguir el color.</p>
+    <div class="av-card stack"><div class="row"><span class="av-badge">Detenido</span><span class="av-badge" data-tone="info">Desplegando</span><span class="av-badge" data-tone="success">En marcha</span><span class="av-badge" data-tone="warning">En pausa</span><span class="av-badge" data-tone="danger">Error</span></div>
+    <div class="av-alert" data-tone="info"><i data-icon="info"></i>Los datos de esta página son ficticios.</div>
+    <div class="av-alert" data-tone="success"><i data-icon="check"></i>La validación se ha completado.</div>
+    <div class="av-alert" data-tone="warning"><i data-icon="alert"></i>El sensor lleva 15 segundos sin enviar datos.</div>
+    <div class="av-alert" data-tone="danger"><i data-icon="alert"></i>Sin conexión con el PLC. Revisa la red del escenario.</div></div>
+  </section>
+  <section id="datos"><h2 class="av-heading">Tablas y tarjetas</h2><p>Ejemplo de una tarjeta de telemetría con unidad, referencia y calidad.</p>
+    <div class="av-card"><h3 id="measurements">Mediciones de planta</h3>
+      <div class="scroll" tabindex="0" role="region" aria-labelledby="measurements"><table class="av-table" aria-labelledby="measurements">
+        <thead><tr><th scope="col">Señal</th><th scope="col">Dispositivo</th><th scope="col">Lectura</th><th scope="col">Calidad</th></tr></thead>
+        <tbody><tr><td>Nivel</td><td class="av-code">TK-101</td><td>74,2 %</td><td><span class="av-badge" data-tone="success">Buena</span></td></tr>
+        <tr><td>Presión</td><td class="av-code">PT-204</td><td>2,8 bar</td><td><span class="av-badge" data-tone="warning">Obsoleta</span></td></tr>
+        <tr><td>Caudal</td><td class="av-code">FT-102</td><td>—</td><td><span class="av-badge" data-tone="danger">Sin señal</span></td></tr></tbody>
+      </table></div></div>
+  </section>
+  <section id="dialogos"><h2 class="av-heading">Diálogos</h2><p>Comprueba el foco inicial, el cierre con Esc y el retorno al botón de apertura.</p>
+    <button id="open" class="av-button">Probar confirmación</button>
+    <dialog class="av-dialog" aria-labelledby="question" aria-describedby="context">
+      <h3 id="question">¿Eliminar el borrador?</h3><p id="context">Este diálogo es una demostración. Ningún dato se eliminará.</p>
+      <form method="dialog" class="row"><button class="av-button" value="cancel" autofocus>Cancelar</button><button class="av-button av-button--danger" value="delete">Eliminar</button></form>
+    </dialog>
+  </section>
+  <section id="acceso"><h2 class="av-heading">Accesibilidad</h2>
+    <ul><li>Usa Tab y Mayús + Tab para navegar, y Esc para cerrar el diálogo.</li>
+    <li>Comprueba el zoom al 200 %, el contraste alto y la reducción de movimiento.</li>
+    <li>Verifica la lectura a 320 px. Las tablas amplias se desplazan dentro de su tarjeta.</li></ul>
+  </section>
+</main>
+<div id="inspector">
+  <div class="av-pane-title">Inspector</div>
+  <div id="preview"></div>
+  <div class="av-pane-title">Propiedades</div>
+  <dl aria-live="polite"></dl>
+  <label><input type="checkbox" checked id="addresses"> Mostrar direcciones IP</label>
+  <button class="av-button av-button--primary" id="export"><i data-icon="copy"></i>Copiar SVG</button>
+</div>
+</div>
+<footer class="av-status"><span>Datos de ejemplo</span><span id="current"></span></footer>
+<output id="notice" role="status"></output>
+</body></html>

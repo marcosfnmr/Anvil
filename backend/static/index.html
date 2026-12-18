@@ -3,24 +3,19 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#101418" />
+    <meta name="theme-color" content="#124a70" />
     <title>Anvil — OT Scenario Builder</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=anvil-forge-mark-20261011" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=anvil-ot-a" />
     <link rel="stylesheet" href="/vendor/drawflow.min.css" />
-    <link rel="stylesheet" href="/style.css?v=runtime-resource-warnings-20261016" />
-    <link rel="stylesheet" href="/events.css" />
-    <link rel="stylesheet" href="/runtime.css?v=telemetry-screen-fix-20261013" />
-    <link rel="stylesheet" href="/accessibility.css" />
-    <link rel="stylesheet" href="/workspace.css?v=hmi-operator-panel-20261013" />
-    <link rel="stylesheet" href="/process-map.css?v=clear-states-catalog-20261013" />
-</head>
-  <body>
+    <link rel="stylesheet" href="/ui/application.css" />
+  </head>
+  <body class="av-ui av-app">
     <a class="skip-link" href="#device-selector">Saltar a la configuración de dispositivos</a>
     <div class="app-shell">
       <header class="topbar">
         <a class="brand" href="/">
-          <img class="brand-mark" src="/favicon.svg?v=anvil-forge-mark-20261009b" alt="" aria-hidden="true" width="40" height="40" />
-          <span><strong>ANVIL</strong><small>OT SCENARIO BUILDER</small></span>
+          <svg class="brand-mark" viewBox="0 0 36 32" fill="currentColor" aria-hidden="true"><path d="M1 4h34v6h-5l-8 8H12L4 11h10l4 3 4-4H7zM12 20h10l6 8H6z"/></svg>
+          <span><strong>ANVIL</strong><small>Ingeniería OT</small></span>
         </a>
         <div class="scenario-meta">
           <label><span>Escenario</span><input id="scenario-name" aria-label="Nombre del escenario" type="text" value="Nueva línea OT" maxlength="80" /></label>
@@ -30,11 +25,12 @@
           <button id="help-button" class="button button-secondary" type="button">Cómo usar Anvil</button>
           <div id="scenario-status" class="status-pill status-stopped"><span class="status-dot"></span><span class="status-label">Detenido</span><span class="deployment-elapsed" data-deployment-elapsed aria-hidden="true"></span></div>
           <button id="save-button" class="button button-secondary" type="button">Guardar</button>
-          <button id="deploy-button" class="button button-primary" type="button">Desplegar</button>
-          <button id="restart-button" class="button button-secondary" type="button" disabled>Reiniciar</button>
-          <button id="pause-button" class="button button-secondary" type="button" disabled>Pausar</button>
-          <button id="resume-button" class="button button-secondary" type="button" disabled>Reanudar</button>
-          <button id="stop-button" class="button button-danger" type="button" disabled>Detener</button>
+          <span class="av-operation-note" hidden>Despliegue reservado a administradores e instructores</span>
+          <button id="deploy-button" class="button av-command button-primary" type="button"><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg>Desplegar</button>
+          <button id="restart-button" class="button av-command button-secondary" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg>Reiniciar</button>
+          <button id="pause-button" class="button av-command button-secondary" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 5v14M17 5v14"/></svg>Pausar</button>
+          <button id="resume-button" class="button av-command button-secondary" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg>Reanudar</button>
+          <button id="stop-button" class="button av-command button-danger" type="button" disabled><svg class="av-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg>Detener</button>
         </div>
       </header>
 

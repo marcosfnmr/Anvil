@@ -26,7 +26,7 @@ class RuntimeFrontendTests(unittest.TestCase):
         logs = self.client.get("/logs.js")
         runtime = self.client.get("/runtime.js")
         canvas = self.client.get("/canvas.js")
-        styles = self.client.get("/runtime.css")
+        styles = self.client.get("/ui/operations.css")
         self.assertIn('id="runtime-panel"', root.text)
         self.assertIn('id="io-map"', root.text)
         self.assertIn('id="signal-history"', root.text)
